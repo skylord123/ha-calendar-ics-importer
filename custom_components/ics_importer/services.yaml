@@ -1,0 +1,34 @@
+import_ics:
+  target:
+    entity:
+      integration: local_calendar
+      domain: calendar
+  fields:
+    file_id:
+      example: "4f1c9a2b7d3e4c5f8a9b0c1d2e3f4a5b"
+      selector:
+        file:
+          accept: ".ics,text/calendar"
+    path:
+      example: "/config/www/appointment.ics"
+      selector:
+        text:
+    on_existing:
+      default: update_if_newer
+      selector:
+        select:
+          translation_key: on_existing
+          options:
+            - update_if_newer
+            - skip
+            - replace
+    dry_run:
+      default: false
+      selector:
+        boolean:
+
+undo_last_import:
+  target:
+    entity:
+      integration: local_calendar
+      domain: calendar

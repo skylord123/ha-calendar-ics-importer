@@ -1,0 +1,16 @@
+{
+  "domain": "ics_importer",
+  "name": "Calendar ICS Importer",
+  "after_dependencies": ["frontend", "lovelace"],
+  "codeowners": ["@skylord123"],
+  "config_flow": true,
+  "dependencies": ["file_upload", "http", "local_calendar"],
+  "documentation": "https://github.com/skylord123/ha-calendar-ics-importer",
+  "integration_type": "service",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/skylord123/ha-calendar-ics-importer/issues",
+  "loggers": ["icalendar", "recurring_ical_events"],
+  "requirements": ["icalendar>=6.1,<8", "recurring-ical-events>=3.3,<4"],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}

@@ -1,0 +1,16 @@
+# Configuration for the local dev Home Assistant (`make dev`).
+# Mounted read-only at /config/configuration.yaml; the rest of /config lives
+# in the gitignored dev/.config/ and is wiped by `make reset`.
+
+default_config:
+
+homeassistant:
+  # Lets `ics_importer.import_ics` read the sample files through its `path` field.
+  allowlist_external_dirs:
+    - /samples
+
+logger:
+  default: info
+  logs:
+    custom_components.ics_importer: debug
+    homeassistant.components.local_calendar: debug

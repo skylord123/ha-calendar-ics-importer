@@ -1,0 +1,33 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Epic Systems Corporation//EpicCare MyChart 11.4//EN
+METHOD:REQUEST
+CALSCALE:GREGORIAN
+BEGIN:VEVENT
+UID:EPIC-APPT-7C3F9A21-4B8D-4E2A-9F61-0D5E8B2C1A44@mychart.lakesidehealth.e
+ xample
+DTSTAMP:20261218T140210Z
+SEQUENCE:1
+DTSTART:20270114T210000Z
+DTEND:20270114T214500Z
+SUMMARY:Office Visit with Priya Raman, MD
+LOCATION:Lakeside Family Medicine\, 1200 Example Pkwy Suite 310\, Denver\, 
+ CO 80203
+DESCRIPTION:Office Visit with Priya Raman\, MD\n\nPlease arrive 15 minutes 
+ before your appointment time to complete check-in. Bring your insurance ca
+ rd and a list of current medications.\n\nNeed to cancel or reschedule? Log
+  in to Lakeside MyChart at https://mychart.lakesidehealth.example or call 
+ (303) 555-0142.\n\nThis message was sent from an unmonitored address.
+ORGANIZER;CN=Lakeside Health:mailto:noreply@mychart.lakesidehealth.example
+ATTENDEE;CN=Jordan Avery;ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED:mailto:jord
+ an.avery@example.com
+STATUS:CONFIRMED
+TRANSP:OPAQUE
+CLASS:PRIVATE
+BEGIN:VALARM
+ACTION:DISPLAY
+DESCRIPTION:Appointment reminder
+TRIGGER:-PT1H
+END:VALARM
+END:VEVENT
+END:VCALENDAR

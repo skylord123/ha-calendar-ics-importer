@@ -1,0 +1,164 @@
+{
+  "config": {
+    "abort": {
+      "single_instance_allowed": "Calendar ICS Importer is already set up."
+    },
+    "step": {
+      "user": {
+        "description": "Adds an action and a dashboard card for importing .ics files into your Local Calendar calendars.",
+        "title": "Calendar ICS Importer"
+      }
+    }
+  },
+  "config_subentries": {
+    "import": {
+      "abort": {
+        "imported": "{calendar}: {summary}.",
+        "nothing_imported": "Nothing changed in {calendar}: {summary}."
+      },
+      "entry_type": "Import",
+      "error": {
+        "import_failed": "The file was not imported: {error}"
+      },
+      "initiate_flow": {
+        "user": "Import .ics file"
+      },
+      "step": {
+        "user": {
+          "data": {
+            "calendar": "Calendar",
+            "file": "File",
+            "on_existing": "If an event is already on the calendar"
+          },
+          "data_description": {
+            "calendar": "The Local Calendar to add the events to.",
+            "file": "An .ics file, like the ones attached to appointment emails.",
+            "on_existing": "Events are matched by their ID, so a rescheduled appointment updates the one you already have."
+          },
+          "description": "Add the events from an .ics file to one of your Local Calendar calendars.",
+          "title": "Import .ics file"
+        }
+      }
+    }
+  },
+  "exceptions": {
+    "backup_missing": {
+      "message": "The backup from before the last import is missing, so it can't be undone."
+    },
+    "calendar_not_found": {
+      "message": "{entity_id} was not found."
+    },
+    "calendar_not_loaded": {
+      "message": "{entity_id} is not loaded right now. Check the Local Calendar integration."
+    },
+    "changed_since_import": {
+      "message": "{calendar} has changed since the last import, so undo would lose those changes."
+    },
+    "file_too_large": {
+      "message": "The file is {size_kb} KB, over the {limit_kb} KB limit set in the integration options."
+    },
+    "import_failed": {
+      "message": "The file could not be imported."
+    },
+    "invalid_file": {
+      "message": "This doesn't look like an .ics calendar file."
+    },
+    "not_local_calendar": {
+      "message": "{entity_id} is not a Local Calendar. Only Local Calendar calendars can be imported into."
+    },
+    "nothing_to_undo": {
+      "message": "There is no import to undo for {calendar}."
+    },
+    "one_calendar": {
+      "message": "Choose exactly one Local Calendar calendar."
+    },
+    "path_not_allowed": {
+      "message": "{path} is not in a folder Home Assistant may read. Add its folder to allowlist_external_dirs."
+    },
+    "path_not_found": {
+      "message": "{path} could not be read."
+    },
+    "target_unreadable": {
+      "message": "The calendar's own file could not be read, so nothing was changed."
+    },
+    "truncated_file": {
+      "message": "The file is incomplete: it ends before the calendar does. Try downloading it again."
+    },
+    "unsupported_version": {
+      "message": "This version of Calendar ICS Importer doesn't support your Home Assistant version's Local Calendar."
+    },
+    "upload_not_found": {
+      "message": "The uploaded file was not found. Upload it again."
+    },
+    "verification_failed": {
+      "message": "The import was stopped because the calendar would not have loaded correctly afterwards. Nothing was changed."
+    },
+    "write_failed": {
+      "message": "The calendar file could not be written. Nothing was changed."
+    }
+  },
+  "issues": {
+    "local_calendar_changed": {
+      "description": "Local Calendar changed in this Home Assistant version, so imports now briefly reload the calendar instead of updating it in place. Imports still work. Update Calendar ICS Importer when a new version is available.",
+      "title": "Calendar ICS Importer needs an update"
+    },
+    "local_calendar_unsupported": {
+      "description": "Local Calendar changed in a way this version of Calendar ICS Importer doesn't understand, so imports are turned off to keep your calendars safe. Update Calendar ICS Importer.",
+      "title": "Calendar ICS Importer can't import right now"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "data": {
+          "admin_only": "Only administrators can import",
+          "backups_to_keep": "Backups to keep per calendar",
+          "max_file_size_mb": "Largest file to accept"
+        },
+        "data_description": {
+          "admin_only": "When off, anyone who can use your dashboards can import.",
+          "backups_to_keep": "A copy of the calendar is saved before every import, in .storage/ics_importer/backups.",
+          "max_file_size_mb": "Larger files are refused."
+        },
+        "title": "Calendar ICS Importer options"
+      }
+    }
+  },
+  "selector": {
+    "on_existing": {
+      "options": {
+        "replace": "Replace it",
+        "skip": "Keep the one on the calendar",
+        "update_if_newer": "Update it if the file is newer"
+      }
+    }
+  },
+  "services": {
+    "import_ics": {
+      "description": "Adds the events from an .ics file to a Local Calendar calendar.",
+      "fields": {
+        "dry_run": {
+          "description": "Only report what would change, without changing the calendar.",
+          "name": "Preview only"
+        },
+        "file_id": {
+          "description": "An uploaded file. Each upload can be used once.",
+          "name": "File"
+        },
+        "on_existing": {
+          "description": "What to do when an event in the file is already on the calendar.",
+          "name": "If an event is already on the calendar"
+        },
+        "path": {
+          "description": "A file on the Home Assistant machine, in a folder listed in allowlist_external_dirs. Use instead of File.",
+          "name": "File path"
+        }
+      },
+      "name": "Import .ics file"
+    },
+    "undo_last_import": {
+      "description": "Puts a calendar back the way it was before its last import, if it hasn't changed since.",
+      "name": "Undo last import"
+    }
+  }
+}

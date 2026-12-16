@@ -1,0 +1,10 @@
+{
+  "services": {
+    "import_ics": {
+      "service": "mdi:calendar-import"
+    },
+    "undo_last_import": {
+      "service": "mdi:undo"
+    }
+  }
+}

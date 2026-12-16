@@ -1,0 +1,14 @@
+# Pins Home Assistant exactly. CI swaps this line for each version in the
+# tests.yml matrix (minimum supported and latest stable).
+pytest-homeassistant==2026.12.2
+
+# Test-only: independent oracle for occurrence checks.
+recurring-ical-events==3.10.3
+hypothesis==6.177.0
+# Version comes from pytest-homeassistant's own pin.
+syrupy
+
+# Lint
+ruff==0.17.7
+mypy==2.5.0
+types-python-dateutil

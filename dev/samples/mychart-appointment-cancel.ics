@@ -1,0 +1,23 @@
+BEGIN:VCALENDAR
+VERSION:2.0
+PRODID:-//Epic Systems Corporation//EpicCare MyChart 11.4//EN
+METHOD:CANCEL
+CALSCALE:GREGORIAN
+BEGIN:VEVENT
+UID:EPIC-APPT-7C3F9A21-4B8D-4E2A-9F61-0D5E8B2C1A44@mychart.lakesidehealth.e
+ xample
+DTSTAMP:20261220T091544Z
+SEQUENCE:2
+DTSTART:20270114T210000Z
+DTEND:20270114T214500Z
+SUMMARY:Canceled: Office Visit with Priya Raman, MD
+LOCATION:Lakeside Family Medicine\, 1200 Example Pkwy Suite 310\, Denver\, 
+ CO 80203
+DESCRIPTION:Your appointment has been canceled. To schedule a new appointme
+ nt\, log in to Lakeside MyChart or call (303) 555-0142.
+ORGANIZER;CN=Lakeside Health:mailto:noreply@mychart.lakesidehealth.example
+ATTENDEE;CN=Jordan Avery;ROLE=REQ-PARTICIPANT:mailto:jordan.avery@example.c
+ om
+STATUS:CANCELLED
+END:VEVENT
+END:VCALENDAR

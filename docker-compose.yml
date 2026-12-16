@@ -1,0 +1,66 @@
+# Local dev environment. Use the Makefile: `make dev`, `make reset`, `make logs`.
+#
+#   HA_VERSION  Home Assistant image tag (stable, beta, dev, 2026.11.3, ...)
+#   HA_PORT     Host port for the web UI (default 8123)
+#   HA_TZ       Container time zone (default America/Denver)
+
+name: ics-importer-dev
+
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:${HA_VERSION:-stable}
+    ports:
+      - "${HA_PORT:-8123}:8123"
+    environment:
+      TZ: ${HA_TZ:-America/Denver}
+    volumes:
+      - ./dev/.config:/config
+      - ./dev/configuration.yaml:/config/configuration.yaml:ro
+      - ./custom_components/ics_importer:/config/custom_components/ics_importer
+      - ./dev/samples:/samples:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost:8123/manifest.json"]
+      interval: 5s
+      timeout: 5s
+      retries: 60
+      start_period: 20s
+    restart: unless-stopped
+
+  # One-shot: onboarding, calendars, config entry and dashboard through HA's
+  # own APIs. Safe to run again (`make seed`). `make e2e` reuses this service
+  # to run dev/e2e.py.
+  seed:
+    image: ghcr.io/astral-sh/uv:python3.14-bookworm-slim
+    depends_on:
+      homeassistant:
+        condition: service_healthy
+    environment:
+      HA_URL: http://homeassistant:8123
+      HA_PUBLIC_URL: http://localhost:${HA_PORT:-8123}
+      HA_TZ: ${HA_TZ:-America/Denver}
+      UV_CACHE_DIR: /uv-cache
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ./dev/seed.py:/work/seed.py:ro
+      - ./dev/e2e.py:/work/e2e.py:ro
+      - ./dev/samples:/work/samples:ro
+      - uv-cache:/uv-cache
+    working_dir: /work
+    command: ["uv", "run", "--quiet", "--script", "/work/seed.py"]
+    restart: "no"
+
+  # Rebuilds the card bundle on save: `docker compose --profile dev up -d card`.
+  card:
+    image: node:22
+    profiles: ["dev"]
+    working_dir: /app/frontend
+    user: "${UID:-1000}:${GID:-1000}"
+    environment:
+      HOME: /tmp
+      npm_config_cache: /tmp/.npm
+    volumes:
+      - .:/app
+    command: ["sh", "-c", "npm ci && npm run watch"]
+
+volumes:
+  uv-cache:

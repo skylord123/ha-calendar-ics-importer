@@ -1,0 +1,77 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  pytest:
+    name: pytest (HA ${{ matrix.name }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Minimum supported Home Assistant (hacs.json "homeassistant").
+          - name: minimum
+            phacc: "2026.11.3"
+          # Newest pytest-homeassistant on PyPI, i.e. the latest stable HA.
+          - name: latest
+            phacc: latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+
+      - name: Pick pytest-homeassistant version
+        run: |
+          version="${{ matrix.phacc }}"
+          if [ "$version" = latest ]; then
+            version=$(curl -fsSL https://pypi.org/pypi/pytest-homeassistant/json | jq -r .info.version)
+          fi
+          echo "Testing against pytest-homeassistant==$version"
+          sed -i "s/^pytest-homeassistant==.*/pytest-homeassistant==$version/" requirements_test.txt
+
+      - name: Install
+        run: |
+          uv venv
+          uv pip install -r requirements_test.txt
+          # ical/icalendar exactly as this HA version pins them.
+          uv run --no-project python dev/ha_requirements.py > ha-requirements.txt
+          uv pip install -r ha-requirements.txt
+
+      - name: pytest
+        run: uv run --no-project pytest -p no:cacheprovider -q
+
+  lint:
+    name: ruff + mypy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.14"
+
+      - name: Install
+        run: |
+          uv venv
+          uv pip install -r requirements_test.txt
+          # ical/icalendar exactly as this HA version pins them.
+          uv run --no-project python dev/ha_requirements.py > ha-requirements.txt
+          uv pip install -r ha-requirements.txt
+
+      - name: ruff check
+        run: uv run --no-project ruff check --output-format=github .
+
+      - name: ruff format
+        run: uv run --no-project ruff format --check .
+
+      - name: mypy
+        run: uv run --no-project mypy

@@ -1,0 +1,42 @@
+name: Card
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  card:
+    name: Build, lint, typecheck, test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+
+      - name: Committed bundle matches a fresh build
+        working-directory: .
+        run: |
+          bundle=custom_components/ics_importer/frontend
+          if [ -n "$(git status --porcelain -- "$bundle")" ]; then
+            git status --short -- "$bundle"
+            git --no-pager diff --stat -- "$bundle"
+            echo "::error::The committed card bundle is out of date. Run 'make build-card' and commit $bundle."
+            exit 1
+          fi

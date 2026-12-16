@@ -1,0 +1,62 @@
+name: End-to-end
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: "41 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    name: HA ${{ matrix.ha }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ha: [stable, beta]
+    env:
+      HA_VERSION: ${{ matrix.ha }}
+      CARD_WATCH: "0"
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Start and seed Home Assistant
+        run: make dev
+
+      - name: Import every sample and check calendar.get_events
+        run: make e2e
+
+      - name: Restart Home Assistant
+        run: |
+          docker compose restart homeassistant
+          docker compose up -d --wait homeassistant
+
+      - name: Calendars still load and match after the restart
+        run: make e2e ARGS=--verify
+
+      - name: No errors from the integration or Local Calendar in the log
+        run: |
+          docker compose logs --no-color homeassistant > ha.log
+          if grep -E "(ERROR|CRITICAL).*(ics_importer|local_calendar)" ha.log; then
+            echo "::error::Home Assistant logged errors for ics_importer or local_calendar"
+            exit 1
+          fi
+
+      - name: Home Assistant log
+        if: always()
+        run: docker compose logs --no-color homeassistant > ha.log || true
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: ha-log-${{ matrix.ha }}
+          path: ha.log
+
+      - name: Stop
+        if: always()
+        run: docker compose down

@@ -1,0 +1,2 @@
+# Calendar files keep their exact bytes: samples and fixtures use CRLF on purpose.
+*.ics -text
