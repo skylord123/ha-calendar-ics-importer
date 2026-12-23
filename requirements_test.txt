@@ -1,6 +1,6 @@
 # Pins Home Assistant exactly. CI swaps this line for each version in the
 # tests.yml matrix (minimum supported and latest stable).
-pytest-homeassistant==2026.12.2
+pytest-homeassistant==2026.12.3
 
 # Test-only: independent oracle for occurrence checks.
 recurring-ical-events==3.10.3
