@@ -4,7 +4,7 @@ pytest-homeassistant==2026.12.2
 
 # Test-only: independent oracle for occurrence checks.
 recurring-ical-events==3.10.3
-hypothesis==6.177.0
+hypothesis==6.177.1
 # Version comes from pytest-homeassistant's own pin.
 syrupy
 
