@@ -1,46 +1,16 @@
-"""The safety checks refuse anything that would damage the calendar."""
+"""Splitting files, and random files checked against the oracle."""
 
-from datetime import UTC, date, datetime, timedelta
+from datetime import date, datetime, timedelta
 import os
 from zoneinfo import ZoneInfo
 
 from hypothesis import HealthCheck, given, settings, strategies as st
-from ical.calendar_stream import IcsCalendarStream
 import pytest
 
-from custom_components.ics_importer.ics import normalize, prepare_import
-from custom_components.ics_importer.ics.errors import VerificationError
 from custom_components.ics_importer.ics.splice import split_calendar, split_property
 
+from .harness import Harness
 from .helpers import fixture, oracle_view, stored_view
-
-DENVER = ZoneInfo("America/Denver")
-NOW = datetime(2026, 6, 1, tzinfo=UTC)
-
-
-def test_gate_catches_the_utc_zero_bug(monkeypatch: pytest.MonkeyPatch) -> None:
-    """If we wrote a winter London series with its zone, the times would shift.
-
-    Force the unsafe representation and check the import is refused rather
-    than written with summer occurrences an hour off.
-    """
-    original = normalize._GroupNormalizer._choose
-
-    def unsafe(self, start, source, recurring, freq):  # type: ignore[no-untyped-def]
-        if source.key == "Europe/London":
-            return normalize.Rep(normalize.Shape.ZONED, source.tz, source), None
-        return original(self, start, source, recurring, freq)
-
-    monkeypatch.setattr(normalize._GroupNormalizer, "_choose", unsafe)
-    with pytest.raises(VerificationError):
-        prepare_import(fixture("london_weekly.ics"), "", local_tz=DENVER, now=NOW)
-
-
-def test_gate_catches_unloadable_rdate(monkeypatch: pytest.MonkeyPatch) -> None:
-    """An RDATE written with a TZID would stop the calendar loading: refused."""
-    monkeypatch.setattr(normalize, "UTC", ZoneInfo("America/New_York"))
-    with pytest.raises(VerificationError):
-        prepare_import(fixture("rdate.ics"), "", local_tz=DENVER, now=NOW)
 
 
 @pytest.mark.parametrize(
@@ -62,14 +32,18 @@ def test_split_property(line: str, expected: tuple[str, str, str]) -> None:
     assert split_property(line) == expected
 
 
-def test_split_round_trips_exactly() -> None:
-    """Rendering a split calendar unchanged gives back the same bytes."""
+def test_split_keeps_events_apart() -> None:
+    """A file is split into its components, with their text unchanged."""
     text = fixture("google_recurring.ics").decode()
-    assert split_calendar(text).render() == text
+    blocks = split_calendar(text).blocks
+    assert [block.kind for block in blocks].count("VEVENT") == text.count(
+        "BEGIN:VEVENT"
+    )
+    assert all(block.text in text for block in blocks)
 
 
-# Property-based check: random events in random zones. Either the import is
-# refused, or it loads and every occurrence matches the oracle.
+# Property-based check: random events in random zones, written to a real Local
+# Calendar entity. Every occurrence must match the oracle.
 
 ZONES = [
     "America/Denver",
@@ -81,6 +55,35 @@ ZONES = [
     "UTC",
     None,
 ]
+
+
+DAYS = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+
+def _exceptions(draw: st.DrawFn, lines: list[str], index: int) -> str:
+    """Remove one occurrence of a daily event and move another."""
+    name, value = next(line for line in lines if line.startswith("DTSTART")).split(":")
+    params = name.removeprefix("DTSTART")
+    first = date.fromisoformat(value[:8])
+    removed = first + timedelta(days=draw(st.integers(0, 5)))
+    moved = removed + timedelta(days=1)
+    if draw(st.booleans()):
+        lines.append(f"EXDATE{params}:{removed:%Y%m%d}{value[8:]}")
+    if not draw(st.booleans()):
+        return ""
+    count = next(int(x.rpartition("=")[2]) for x in lines if "COUNT=" in x)
+    if (moved - first).days >= count:
+        return ""
+    target = moved + timedelta(days=draw(st.integers(-3, 40)))
+    end = next(line for line in lines if line.startswith(("DTEND", "DURATION")))
+    if end.startswith("DTEND"):
+        end = f"DTEND{params}:{target + timedelta(days=1):%Y%m%d}"
+    return (
+        f"BEGIN:VEVENT\nUID:fuzz-{index}@example.com\nDTSTAMP:20260101T000000Z\n"
+        f"RECURRENCE-ID{params}:{moved:%Y%m%d}{value[8:]}\n"
+        f"DTSTART{params}:{target:%Y%m%d}{value[8:]}\n{end}\n"
+        f"SUMMARY:Moved {index}\nEND:VEVENT\n"
+    )
 
 
 @st.composite
@@ -113,10 +116,20 @@ def ics_files(draw: st.DrawFn) -> bytes:
             else:
                 lines.append(f"DTSTART;TZID={zone}:{stamp}")
             lines.append(f"DURATION:PT{draw(st.integers(0, 180))}M")
+        override = ""
         if draw(st.booleans()):
             freq = draw(st.sampled_from(["DAILY", "WEEKLY", "MONTHLY", "YEARLY"]))
-            lines.append(f"RRULE:FREQ={freq};COUNT={draw(st.integers(1, 15))}")
-        events.append("BEGIN:VEVENT\n" + "\n".join(lines) + "\nEND:VEVENT\n")
+            rule = f"RRULE:FREQ={freq};COUNT={draw(st.integers(1, 15))}"
+            if freq == "WEEKLY" and draw(st.booleans()):
+                days = draw(st.sets(st.sampled_from(DAYS), min_size=1, max_size=3))
+                # The first occurrence has to match the rule.
+                days.add(DAYS[start_day.weekday()])
+                rule += f";BYDAY={','.join(sorted(days))}"
+                rule += f";INTERVAL={draw(st.integers(1, 3))}"
+            lines.append(rule)
+            if freq == "DAILY":
+                override = _exceptions(draw, lines, index)
+        events.append("BEGIN:VEVENT\n" + "\n".join(lines) + "\nEND:VEVENT\n" + override)
     return (
         "BEGIN:VCALENDAR\nVERSION:2.0\nPRODID:-//fuzz//EN\n"
         + "".join(events)
@@ -133,17 +146,16 @@ def ics_files(draw: st.DrawFn) -> bytes:
     data=ics_files(),
     local=st.sampled_from(["America/Denver", "Europe/London", "Australia/Sydney"]),
 )
-def test_fuzz_imports_are_exact_or_refused(data: bytes, local: str) -> None:
+def test_fuzz_imports_are_exact(data: bytes, local: str) -> None:
     """Whatever we write loads in Local Calendar and matches the oracle."""
     local_tz = ZoneInfo(local)
-    try:
-        result = prepare_import(data, "", local_tz=local_tz, now=NOW)
-    except VerificationError:
-        return
-    assert result.new_text is not None
-    IcsCalendarStream.calendar_from_ics(result.new_text)
+    harness = Harness(local_tz)
+    result = harness.run(data)
+    assert not result.errors
     start = datetime(2025, 12, 1, tzinfo=local_tz)
     end = datetime(2028, 6, 1, tzinfo=local_tz)
-    assert stored_view(result.new_text, local_tz, start, end) == oracle_view(
-        data, local_tz, start, end
-    )
+    skipped = sum("hour that repeats" in warning for warning in result.warnings)
+    stored = stored_view(harness.text, local_tz, start, end)
+    expected = oracle_view(data, local_tz, start, end)
+    assert set(stored) <= set(expected)
+    assert (len(stored) == len(expected)) is (skipped == 0)

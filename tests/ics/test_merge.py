@@ -1,20 +1,18 @@
-"""Merging into a calendar that already has events."""
+"""Importing into a calendar that already has events."""
 
-from datetime import UTC, datetime
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from custom_components.ics_importer.ics import Action, OnExisting, prepare_import
-from custom_components.ics_importer.ics.errors import TargetCalendarError
+from custom_components.ics_importer.ics import Action, OnExisting
 
-from .helpers import fixture, stored_view
+from .harness import Harness
+from .helpers import Occurrence, fixture, stored_view
 
 DENVER = ZoneInfo("America/Denver")
-NOW = datetime(2026, 6, 1, tzinfo=UTC)
 
-# What a Local Calendar file looks like after events were added in Home
-# Assistant: floating local times, a VTIMEZONE, ical's PRODID and layout.
+# A Local Calendar file with events added in Home Assistant.
 HA_CALENDAR = """BEGIN:VCALENDAR
 PRODID:-//homeassistant.io//local_calendar 1.0//EN
 VERSION:2.0
@@ -38,46 +36,52 @@ END:VCALENDAR
 """
 
 
-def _import(name: str, existing: str = HA_CALENDAR, **kwargs: object):
-    return prepare_import(fixture(name), existing, local_tz=DENVER, now=NOW, **kwargs)  # type: ignore[arg-type]
+@pytest.fixture
+def calendar() -> Harness:
+    """Return a calendar with two events of its own."""
+    return Harness(DENVER, HA_CALENDAR)
 
 
-def test_existing_events_are_kept_byte_for_byte() -> None:
-    """Existing events are copied through exactly; new ones are appended."""
-    result = _import("mychart_request.ics")
-    assert result.new_text is not None
-    assert result.new_text.startswith(HA_CALENDAR.removesuffix("END:VCALENDAR\n"))
-    assert result.new_text.endswith("END:VCALENDAR\n")
+def _shown(calendar: Harness, month: int, year: int = 2026) -> list[Occurrence]:
+    end = datetime(year + month // 12, month % 12 + 1, 1, tzinfo=DENVER)
+    return stored_view(
+        calendar.text, DENVER, datetime(year, month, 1, tzinfo=DENVER), end
+    )
+
+
+def test_other_events_are_left_alone(calendar: Harness) -> None:
+    """Events that aren't in the file stay as they were."""
+    before = _shown(calendar, 12)
+    result = calendar.run(fixture("mychart_request.ics"))
     assert result.count(Action.ADD) == 1
+    after = _shown(calendar, 12)
+    assert len(after) == len(before) + 1
+    assert set(before) < set(after)
+    assert "Bring the forms\\, and the card" in calendar.text
 
 
-def test_reimport_is_skipped() -> None:
+def test_reimport_is_skipped(calendar: Harness) -> None:
     """Importing the same file twice changes nothing the second time."""
-    first = _import("mychart_request.ics")
-    assert first.new_text is not None
-    second = _import("mychart_request.ics", first.new_text)
-    assert second.new_text is None
+    calendar.run(fixture("mychart_request.ics"))
+    second = calendar.run(fixture("mychart_request.ics"))
+    assert second.changes == []
     assert second.count(Action.SKIP) == 1
 
 
-def test_rescheduled_appointment_updates() -> None:
+def test_rescheduled_appointment_updates(calendar: Harness) -> None:
     """A higher SEQUENCE replaces the earlier version of the event."""
-    first = _import("mychart_request.ics")
-    assert first.new_text is not None
-    second = _import("mychart_rescheduled.ics", first.new_text)
+    calendar.run(fixture("mychart_request.ics"))
+    second = calendar.run(fixture("mychart_rescheduled.ics"))
     assert second.count(Action.UPDATE) == 1
-    assert second.new_text is not None
-    assert second.new_text.count("7F3A9C21E5B44D0A9E6F1C2B3A4D5E6F") == 1
-    assert "DTSTART:20261218T170000Z" in second.new_text
-    assert "Dentist" in second.new_text
+    assert calendar.text.count("7F3A9C21E5B44D0A9E6F1C2B3A4D5E6F") == 1
+    assert "2026-12-18T17:00:00+00:00" in {o[1] for o in _shown(calendar, 12)}
 
 
-def test_older_version_does_not_overwrite_newer() -> None:
+def test_older_version_does_not_overwrite_newer(calendar: Harness) -> None:
     """With update_if_newer, an older SEQUENCE is skipped."""
-    first = _import("mychart_rescheduled.ics")
-    assert first.new_text is not None
-    second = _import("mychart_request.ics", first.new_text)
-    assert second.new_text is None
+    calendar.run(fixture("mychart_rescheduled.ics"))
+    second = calendar.run(fixture("mychart_request.ics"))
+    assert second.changes == []
     assert second.events[0].reason == "already on this calendar and up to date"
 
 
@@ -88,87 +92,159 @@ def test_older_version_does_not_overwrite_newer() -> None:
         pytest.param(OnExisting.REPLACE, Action.UPDATE, id="replace"),
     ],
 )
-def test_on_existing_modes(on_existing: OnExisting, expected: Action) -> None:
+def test_on_existing_modes(
+    calendar: Harness, on_existing: OnExisting, expected: Action
+) -> None:
     """Skip and replace modes behave as named, regardless of SEQUENCE."""
-    first = _import("mychart_rescheduled.ics")
-    assert first.new_text is not None
-    second = _import("mychart_request.ics", first.new_text, on_existing=on_existing)
+    calendar.run(fixture("mychart_rescheduled.ics"))
+    second = calendar.run(fixture("mychart_request.ics"), on_existing)
     assert second.events[0].action is expected
 
 
-def test_cancel_hides_the_event() -> None:
-    """METHOD:CANCEL marks the event cancelled, so Home Assistant hides it."""
-    first = _import("mychart_request.ics")
-    assert first.new_text is not None
-    second = _import("mychart_cancel.ics", first.new_text)
+def test_event_with_unknown_version(calendar: Harness) -> None:
+    """An event we have no record of changes only when asked to replace it."""
+    calendar.run(fixture("mychart_request.ics"))
+    calendar.records.clear()
+    second = calendar.run(fixture("mychart_rescheduled.ics"))
+    assert second.changes == []
+    assert "Choose Replace" in (second.events[0].reason or "")
+    third = calendar.run(fixture("mychart_rescheduled.ics"), OnExisting.REPLACE)
+    assert third.count(Action.UPDATE) == 1
+
+
+def test_series_without_a_record_is_left_alone(calendar: Harness) -> None:
+    """A series we didn't import can't be put back by undo, so it isn't changed."""
+    calendar.run(fixture("google_recurring.ics"))
+    calendar.records.clear()
+    before = calendar.text
+    second = calendar.run(fixture("google_recurring.ics"), OnExisting.REPLACE)
+    standup = next(e for e in second.events if e.uid.startswith("standup"))
+    assert standup.action is Action.SKIP
+    assert any("could not be undone" in warning for warning in second.warnings)
+    assert before.count("RRULE") == calendar.text.count("RRULE")
+
+
+def test_cancel_removes_the_event(calendar: Harness) -> None:
+    """METHOD:CANCEL removes the event, and an older invite can't bring it back."""
+    calendar.run(fixture("mychart_request.ics"))
+    second = calendar.run(fixture("mychart_cancel.ics"))
     assert second.count(Action.CANCEL) == 1
-    assert second.new_text is not None
-    assert "STATUS:CANCELLED" in second.new_text
-    window = (datetime(2026, 12, 1, tzinfo=DENVER), datetime(2027, 1, 1, tzinfo=DENVER))
-    summaries = [o[0] for o in stored_view(second.new_text, DENVER, *window)]
-    assert not any("Alex Example" in summary for summary in summaries)
-    assert "Dentist" in summaries
+    assert {o[0] for o in _shown(calendar, 12)} == {"Dentist", "Christmas"}
+    third = calendar.run(fixture("mychart_request.ics"))
+    assert third.changes == []
+    assert third.events[0].reason == "this event was cancelled by a newer file"
 
 
-def test_cancel_for_unknown_event_is_skipped() -> None:
+def test_cancel_for_unknown_event_is_skipped(calendar: Harness) -> None:
     """Cancelling something that is not on the calendar does nothing."""
-    result = _import("mychart_cancel.ics")
-    assert result.new_text is None
+    result = calendar.run(fixture("mychart_cancel.ics"))
+    assert result.changes == []
     assert result.events[0].reason == "cancelled, and not on this calendar"
 
 
-def test_cancel_single_occurrence() -> None:
+def test_cancel_single_occurrence(calendar: Harness) -> None:
     """A CANCEL with only a RECURRENCE-ID removes just that occurrence."""
-    first = _import("google_recurring.ics")
-    assert first.new_text is not None
-    window = (datetime(2026, 5, 1, tzinfo=DENVER), datetime(2026, 5, 31, tzinfo=DENVER))
-    before = stored_view(first.new_text, DENVER, *window)
-    second = _import("cancel_instance.ics", first.new_text)
+    calendar.run(fixture("google_recurring.ics"))
+    before = _shown(calendar, 5)
+    second = calendar.run(fixture("cancel_instance.ics"))
     assert second.count(Action.CANCEL) == 1
-    assert second.new_text is not None
-    after = stored_view(second.new_text, DENVER, *window)
-    removed = [o for o in before if o not in after]
-    assert removed == [
+    after = _shown(calendar, 5)
+    assert [o for o in before if o not in after] == [
         ("Team standup", "2026-05-04T16:30:00+00:00", "2026-05-04T17:00:00+00:00")
     ]
 
 
-def test_expanded_series_is_replaced_as_a_whole() -> None:
+# One occurrence of the fixture's weekly series, moved by a later email.
+MOVED = b"""BEGIN:VCALENDAR
+VERSION:2.0
+BEGIN:VEVENT
+UID:standup-weekly@google.com
+RECURRENCE-ID;TZID=America/Los_Angeles:%s
+DTSTART;TZID=America/Los_Angeles:20260512T150000
+DTEND;TZID=America/Los_Angeles:20260512T153000
+DTSTAMP:20260501T000000Z
+SEQUENCE:3
+SUMMARY:Team standup (late)
+END:VEVENT
+END:VCALENDAR
+"""
+
+
+def test_moved_occurrence_without_its_series(calendar: Harness) -> None:
+    """A file with only a changed occurrence changes that one and keeps the rest."""
+    calendar.run(fixture("google_recurring.ics"))
+    before = _shown(calendar, 5)
+    result = calendar.run(MOVED % b"20260511T093000")
+    assert result.count(Action.UPDATE) == 1
+    after = _shown(calendar, 5)
+    assert len(after) == len(before)
+    assert [o for o in after if o not in before] == [
+        (
+            "Team standup (late)",
+            "2026-05-12T22:00:00+00:00",
+            "2026-05-12T22:30:00+00:00",
+        )
+    ]
+
+
+def test_moved_occurrence_that_is_not_in_the_series(calendar: Harness) -> None:
+    """A changed occurrence on a date the series doesn't have is skipped."""
+    calendar.run(fixture("google_recurring.ics"))
+    result = calendar.run(MOVED % b"20260513T093000")
+    assert result.changes == []
+    assert result.events[0].reason == "that date isn't part of the series"
+
+
+def test_moved_occurrence_of_an_expanded_series(calendar: Harness) -> None:
+    """The same works for a series that was imported as separate events."""
+    calendar.run(fixture("london_weekly.ics"))
+    uid = "london-weekly@example.com/ics-importer/"
+    stamp = calendar.text.split(uid)[3][:16]
+    moved = MOVED.replace(b"standup-weekly@google.com", b"london-weekly@example.com")
+    moved = moved.replace(b";TZID=America/Los_Angeles:%s", b":%s") % stamp.encode()
+    result = calendar.run(moved)
+    assert result.count(Action.UPDATE) == 1
+    assert calendar.text.count(uid) == 20
+    assert "Team standup (late)" in {o[0] for o in _shown(calendar, 5)}
+
+
+def test_expanded_series_is_replaced_as_a_whole(calendar: Harness) -> None:
     """Re-importing a newer expanded series replaces every expanded event."""
-    first = prepare_import(
-        fixture("london_weekly.ics"), HA_CALENDAR, local_tz=DENVER, now=NOW
-    )
-    assert first.new_text is not None
+    calendar.run(fixture("london_weekly.ics"))
     newer = fixture("london_weekly.ics").replace(
         b"DTSTAMP:20260101T000000Z", b"DTSTAMP:20260301T000000Z"
     )
-    second = prepare_import(newer, first.new_text, local_tz=DENVER, now=NOW)
-    assert second.new_text is not None
-    assert second.new_text.count("london-weekly@example.com/ics-importer/") == 20
+    second = calendar.run(newer)
+    assert calendar.text.count("london-weekly@example.com/ics-importer/") == 20
     assert second.count(Action.UPDATE) == 2
 
 
-def test_unreadable_target_is_refused() -> None:
-    """A calendar file that Local Calendar itself could not load is never touched."""
-    with pytest.raises(TargetCalendarError):
-        _import("mychart_request.ics", "BEGIN:VCALENDAR\nBEGIN:VEVENT\nEND:VCALENDAR\n")
+def test_hidden_cancelled_event_is_not_duplicated() -> None:
+    """Version 0.1.0 left cancelled events in the file, hidden. They make way."""
+    hidden = Harness(DENVER, HA_CALENDAR)
+    hidden.run(fixture("mychart_request.ics"))
+    text = hidden.text.replace(
+        "UID:7F3A9C21E5B44D0A9E6F1C2B3A4D5E6F",
+        "STATUS:CANCELLED\nUID:7F3A9C21E5B44D0A9E6F1C2B3A4D5E6F",
+    )
+    assert text != hidden.text
+    calendar = Harness(DENVER, text)
+    result = calendar.run(fixture("mychart_request.ics"))
+    assert result.count(Action.ADD) == 1
+    assert calendar.text.count("7F3A9C21E5B44D0A9E6F1C2B3A4D5E6F") == 1
+    assert len(_shown(calendar, 12)) == 3
 
 
-def test_crlf_target_keeps_crlf() -> None:
-    """A file with CRLF line endings stays CRLF, including the new events."""
-    crlf = HA_CALENDAR.replace("\n", "\r\n")
-    result = _import("mychart_request.ics", crlf)
-    assert result.new_text is not None
-    assert result.new_text.startswith(crlf.removesuffix("END:VCALENDAR\r\n"))
-    assert "\n" not in result.new_text.replace("\r\n", "")
-
-
-def test_vtimezone_added_once() -> None:
-    """A VTIMEZONE for a zone used by new events is added only if missing."""
-    first = _import("outlook_windows_tz.ics")
-    assert first.new_text is not None
-    assert first.new_text.count("TZID:America/Denver") == 1
-    again = _import("rdate.ics", first.new_text)
-    assert again.new_text is not None
-    assert again.new_text.count("TZID:America/Denver") == 1
-    assert again.new_text.count("TZID:America/New_York") == 1
+def test_repeated_hour_is_skipped() -> None:
+    """The second 1:30 on the night clocks go back can't be stored, so it's skipped."""
+    calendar = Harness(DENVER)
+    data = (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:late@example.com\n"
+        "DTSTAMP:20260101T000000Z\nDTSTART:20261101T083000Z\n"
+        "DTEND:20261101T090000Z\nSUMMARY:Late\nEND:VEVENT\nEND:VCALENDAR\n"
+    )
+    result = calendar.run(data.encode())
+    assert result.changes == []
+    assert any("hour that repeats" in warning for warning in result.warnings)
+    earlier = calendar.run(data.replace("T08", "T07").encode())
+    assert earlier.count(Action.ADD) == 1

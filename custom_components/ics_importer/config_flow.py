@@ -19,12 +19,10 @@ import probatio as vol
 from .const import (
     ATTR_ON_EXISTING,
     CONF_ADMIN_ONLY,
-    CONF_BACKUPS_TO_KEEP,
     CONF_CALENDAR,
     CONF_FILE,
     CONF_MAX_FILE_SIZE_MB,
     DEFAULT_ADMIN_ONLY,
-    DEFAULT_BACKUPS_TO_KEEP,
     DEFAULT_MAX_FILE_SIZE_MB,
     DOMAIN,
     LOCAL_CALENDAR,
@@ -72,7 +70,7 @@ class IcsImporterConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class IcsImporterOptionsFlow(OptionsFlow):
-    """Change who can import and how many backups to keep."""
+    """Change who can import and how large a file can be."""
 
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
@@ -87,14 +85,6 @@ class IcsImporterOptionsFlow(OptionsFlow):
                     CONF_ADMIN_ONLY,
                     default=options.get(CONF_ADMIN_ONLY, DEFAULT_ADMIN_ONLY),
                 ): selector.BooleanSelector(),
-                vol.Required(
-                    CONF_BACKUPS_TO_KEEP,
-                    default=options.get(CONF_BACKUPS_TO_KEEP, DEFAULT_BACKUPS_TO_KEEP),
-                ): selector.NumberSelector(
-                    selector.NumberSelectorConfig(
-                        min=1, max=200, step=1, mode=selector.NumberSelectorMode.BOX
-                    )
-                ),
                 vol.Required(
                     CONF_MAX_FILE_SIZE_MB,
                     default=options.get(
@@ -148,9 +138,7 @@ class ImportFileFlow(ConfigSubentryFlow):
                 errors["base"] = "import_failed"
                 placeholders["error"] = str(err) or type(err).__name__
             else:
-                reason = (
-                    "imported" if result.new_text is not None else "nothing_imported"
-                )
+                reason = "imported" if result.changes else "nothing_imported"
                 return self.async_abort(
                     reason=reason,
                     description_placeholders={

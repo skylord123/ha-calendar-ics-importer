@@ -1,29 +1,37 @@
-"""Plan, merge and verify an import. Pure functions: no Home Assistant here."""
+"""Read a file and work out what to change. No Home Assistant imports here."""
 
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 import logging
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from ical.event import Event as IcalEvent, EventStatus
-
 from .decode import decode_ics
-from .errors import IcsImportError, Notice, TargetCalendarError
-from .normalize import EXPANDED_UID_SEPARATOR, Context, NormalizedGroup, normalize_group
-from .parse import IGNORED_KINDS, parse_source
-from .render import (
-    RenderError,
-    new_calendar,
-    render_events,
-    render_group,
-    render_timezone,
+from .errors import Notice, TooManyChangesError
+from .model import (
+    Change,
+    Details,
+    EventData,
+    LiveEvent,
+    Record,
+    When,
+    as_datetime,
+    base_uid,
+    group_live,
+    instant,
 )
-from .splice import Block, CalendarText, SpliceError, split_calendar
-from .verify import load_calendar, verify_merge
+from .normalize import Context, NormalizedGroup, normalize_group
+from .parse import IGNORED_KINDS, parse_source
 
 _LOGGER = logging.getLogger(__name__)
+
+# Local Calendar saves its whole file for every event, so the time an import
+# takes grows with the square of the number of events.
+MAX_CHANGES = 1000
+# How far ahead the calendar is read. One-off events later than this are only
+# recognized if the file or our own records mention them.
+LOOK_AHEAD = timedelta(days=366 * 5)
 
 
 class OnExisting(StrEnum):
@@ -73,10 +81,22 @@ class EventResult:
 
 
 @dataclass(slots=True)
-class ImportResult:
-    """The outcome of planning an import."""
+class Source:
+    """The uploaded file, read and converted, before looking at the calendar."""
 
-    new_text: str | None
+    groups: list[NormalizedGroup]
+    notices: list[Notice]
+    errors: list[str]
+    ignored: int
+    # The latest time the calendar has to be read up to.
+    until: datetime
+
+
+@dataclass(slots=True)
+class ImportResult:
+    """What an import changes, and what to tell the user."""
+
+    changes: list[Change] = field(default_factory=list)
     events: list[EventResult] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     errors: list[str] = field(default_factory=list)
@@ -100,66 +120,19 @@ class ImportResult:
         }
 
 
-@dataclass(slots=True)
-class _Existing:
-    events: list[IcalEvent] = field(default_factory=list)
-
-    @property
-    def master(self) -> IcalEvent | None:
-        for event in self.events:
-            if event.recurrence_id is None:
-                return event
-        return self.events[0] if self.events else None
-
-    @property
-    def sequence(self) -> int:
-        return max((event.sequence or 0 for event in self.events), default=0)
-
-    @property
-    def dtstamp(self) -> datetime | None:
-        stamps = [
-            event.dtstamp
-            for event in self.events
-            if isinstance(event.dtstamp, datetime)
-        ]
-        return max((_utc(s) for s in stamps), default=None)
-
-
-def prepare_import(
+def read_source(
     data: bytes,
-    existing_text: str,
     *,
     local_tz: ZoneInfo,
-    on_existing: OnExisting = OnExisting.UPDATE_IF_NEWER,
     now: datetime | None = None,
     max_bytes: int | None = None,
-) -> ImportResult:
-    """Work out the new calendar text for importing `data`.
-
-    Raises IcsImportError (or a subclass) when the import cannot go ahead.
-    `new_text` is None when nothing would change.
-    """
-    now = now or datetime.now(UTC)
+) -> Source:
+    """Read an uploaded file. Raises IcsImportError if it can't be used."""
+    now = (now or datetime.now(UTC)).astimezone(local_tz)
     text, notices = decode_ics(data, max_bytes)
-    source = parse_source(text)
-    notices.extend(source.notices)
-
-    try:
-        original = split_calendar(existing_text)
-        current = load_calendar(original.render())
-    except (SpliceError, Exception) as err:
-        raise TargetCalendarError(
-            f"The calendar's own file could not be read: {err}"
-        ) from err
-
-    existing: dict[str, _Existing] = {}
-    for event in current.events:
-        base = _base_uid(event.uid or "")
-        existing.setdefault(base, _Existing()).events.append(event)
-
-    ctx = Context(local_tz=local_tz, now=now, method=source.method)
-    result = ImportResult(new_text=None, ignored=sum(source.ignored.values()))
-    for kind, count in source.ignored.items():
+    parsed = parse_source(text)
+    notices.extend(parsed.notices)
+    for kind, count in parsed.ignored.items():
         label = IGNORED_KINDS.get(kind, kind.lower())
         notices.append(
             Notice(
@@ -168,290 +141,275 @@ def prepare_import(
             )
         )
 
-    drop_ids: set[int] = set()
-    dropped: list[Block] = []
-    added: list[str] = []
-    expected_events: list[IcalEvent] = []
-    touched: set[str] = set()
-
-    for group_source in source.groups:
+    ctx = Context(local_tz=local_tz, now=now, method=parsed.method)
+    groups: list[NormalizedGroup] = []
+    errors: list[str] = []
+    for source in parsed.groups:
         try:
-            group = normalize_group(group_source, ctx)
-        except Exception as err:
-            _LOGGER.debug("Could not normalize %s", group_source.uid, exc_info=True)
-            result.errors.append(f"{group_source.uid}: could not be read ({err})")
-            continue
-        if group is None:
+            group = normalize_group(source, ctx)
+        except Exception as err:  # One bad event must not stop the rest
+            _LOGGER.debug("Could not read %s", source.uid, exc_info=True)
+            errors.append(f"{source.uid}: could not be read ({err})")
             continue
         notices.extend(group.notices)
-        outcome = _plan_group(group, existing.get(group.uid), on_existing, ctx)
-        if outcome.action is Action.SKIP or outcome.blocks is None:
-            result.events.append(
-                _event_result(group, outcome.action, outcome.reason, local_tz)
-            )
-            if outcome.error:
-                result.errors.append(f"{group.summary}: {outcome.error}")
-            continue
-        for block in original.blocks:
-            if (
-                block.kind == "VEVENT"
-                and outcome.drops(block)
-                and id(block) not in drop_ids
-            ):
-                drop_ids.add(id(block))
-                dropped.append(block)
-        added.extend(outcome.blocks)
-        expected_events.extend(outcome.events)
-        touched.update(event.uid for event in outcome.events if event.uid)
-        notices.extend(outcome.notices)
-        result.events.append(
-            _event_result(group, outcome.action, outcome.reason, local_tz)
-        )
+        groups.append(group)
 
-    result.warnings = _unique(str(notice) for notice in notices)
-    if not added:
-        return result
-
-    timezone_blocks = _missing_timezones(original, added)
-    new_text = original.render(
-        drop=lambda block: id(block) in drop_ids, add=[*added, *timezone_blocks]
-    )
-    # Existing parts of a series we only partly changed (e.g. one cancelled
-    # occurrence) stay, so they belong in the expected result too.
-    dropped_keys = {(block.uid, block.recurrence_id) for block in dropped}
-    kept = [
-        event
-        for event in current.events
-        if event.uid in touched and (event.uid, event.recurrence_id) not in dropped_keys
+    ends = [
+        as_datetime(details.end, now)
+        for group in groups
+        for event in group.events
+        for details in (event.details, *(new for _, new in event.moved))
     ]
-    verify_merge(
-        original=original,
-        new_text=new_text,
-        dropped=dropped,
-        added_blocks=added,
-        expected=new_calendar(events=[*kept, *expected_events]),
-        touched_uids=touched,
-        local_tz=local_tz,
-        now=now,
-        timezone_blocks=len(timezone_blocks),
+    return Source(
+        groups=groups,
+        notices=notices,
+        errors=errors,
+        ignored=sum(parsed.ignored.values()),
+        until=max([now + LOOK_AHEAD, *(end + timedelta(days=1) for end in ends)]),
     )
-    result.new_text = new_text
+
+
+def plan_import(
+    source: Source,
+    live: list[LiveEvent],
+    records: dict[str, Record],
+    *,
+    on_existing: OnExisting = OnExisting.UPDATE_IF_NEWER,
+) -> ImportResult:
+    """Compare the file with the calendar and decide what to change."""
+    on_calendar = group_live(live)
+
+    result = ImportResult(errors=list(source.errors), ignored=source.ignored)
+    notices = list(source.notices)
+    for group in source.groups:
+        action, reason, change = _Planner(
+            group, on_calendar.get(group.uid, []), records.get(group.uid), on_existing
+        ).plan(notices)
+        if change is not None:
+            result.changes.append(change)
+        result.events.append(_event_result(group, action, reason))
+    result.warnings = list(dict.fromkeys(str(notice) for notice in notices))
+
+    writes = sum(
+        1 + len(event.excluded) + len(event.moved)
+        for change in result.changes
+        for event in change.record.events
+    )
+    if writes > MAX_CHANGES:
+        raise TooManyChangesError(
+            f"{writes} changes, over the limit of {MAX_CHANGES}",
+            count=str(writes),
+            limit=str(MAX_CHANGES),
+        )
     return result
 
 
-@dataclass(slots=True)
-class _Outcome:
-    action: Action
-    reason: str | None = None
-    blocks: list[str] | None = None
-    events: list[IcalEvent] = field(default_factory=list)
-    drop_uid: str | None = None
-    drop_recurrence_ids: set[str | None] | None = None
-    notices: list[Notice] = field(default_factory=list)
-    error: str | None = None
+type _Plan = tuple[Action, str | None, Change | None]
 
-    def drops(self, block: Block) -> bool:
-        if self.drop_uid is None or block.uid is None:
-            return False
-        if _base_uid(block.uid) != self.drop_uid:
-            return False
-        if self.drop_recurrence_ids is None:
-            return True
-        return block.recurrence_id in self.drop_recurrence_ids
+_UNKNOWN_VERSION = (
+    "already on this calendar, but not known which version is newer. "
+    "Choose Replace to use the file's version"
+)
+_UNTRACKED = (
+    "this repeating event was not added by Calendar ICS Importer, so changing it "
+    "could not be undone. Delete it from the calendar first, then import again"
+)
 
 
-def _plan_group(
-    group: NormalizedGroup,
-    existing: _Existing | None,
-    on_existing: OnExisting,
-    ctx: Context,
-) -> _Outcome:
-    if group.cancel_whole:
-        if existing is None:
-            return _Outcome(Action.SKIP, "not on this calendar, nothing to cancel")
-        # Only the series master is rewritten; its overrides stay as they are.
-        events = [
-            _cancelled(event)
-            for event in existing.events
-            if event.recurrence_id is None
-        ]
-        return _Outcome(
-            Action.CANCEL,
-            blocks=render_events(events),
-            events=events,
-            drop_uid=group.uid,
-            drop_recurrence_ids={None},
-        )
-    if group.cancel_instances:
-        return _cancel_instances(group, existing, ctx)
-    if not group.components:
-        return _Outcome(Action.SKIP, "could not be read")
+class _Planner:
+    """Decides what happens to one source event."""
 
-    if existing is None:
+    def __init__(
+        self,
+        group: NormalizedGroup,
+        live: list[LiveEvent],
+        record: Record | None,
+        on_existing: OnExisting,
+    ) -> None:
+        self.group = group
+        self.live = live
+        self.record = record
+        self.on_existing = on_existing
+
+    def plan(self, notices: list[Notice]) -> _Plan:
+        """Return the action, the reason for it, and the change to make."""
+        group = self.group
         if group.status_cancelled:
-            return _Outcome(Action.SKIP, "cancelled, and not on this calendar")
-        action = Action.ADD
-    elif on_existing is OnExisting.SKIP:
-        return _Outcome(Action.SKIP, "already on this calendar")
-    elif on_existing is OnExisting.UPDATE_IF_NEWER and not _is_newer(group, existing):
-        return _Outcome(Action.SKIP, "already on this calendar and up to date")
-    else:
-        action = Action.CANCEL if group.status_cancelled else Action.UPDATE
+            return self._cancel(notices)
+        if group.problem or not group.events:
+            return Action.SKIP, group.problem or "could not be read", None
+        if not self.live:
+            if self._cancelled_before() and self.on_existing is not OnExisting.REPLACE:
+                return Action.SKIP, "this event was cancelled by a newer file", None
+            return self._change(Action.ADD, [], group.events)
+        if self.on_existing is OnExisting.SKIP:
+            return Action.SKIP, "already on this calendar", None
+        replacing = self.on_existing is OnExisting.REPLACE
+        if not replacing:
+            if self.record is None:
+                return Action.SKIP, _UNKNOWN_VERSION, None
+            if not self._is_newer():
+                return Action.SKIP, "already on this calendar and up to date", None
+        before, problem = self._before(replacing, notices)
+        if before is None:
+            return Action.SKIP, problem, None
+        after = group.events
+        if group.change_instances:
+            # Only some occurrences were sent: change those, keep the others.
+            after = before
+            for new, (original, details) in zip(
+                group.events, group.change_instances, strict=True
+            ):
+                after, found = _edit_occurrence(after, original, details)
+                if found:
+                    continue
+                if any(event.rrule for event in before):
+                    return Action.SKIP, "that date isn't part of the series", None
+                after = [*after, new]
+        return self._change(Action.UPDATE, before, after)
 
-    try:
-        rendered, notices = render_group(group)
-    except RenderError as err:
-        return _Outcome(Action.SKIP, "could not be imported safely", error=str(err))
-    return _Outcome(
-        action,
-        blocks=rendered.blocks,
-        events=rendered.events,
-        drop_uid=group.uid if existing is not None else None,
-        notices=notices,
-    )
+    def _cancel(self, notices: list[Notice]) -> _Plan:
+        group = self.group
+        if not self.live:
+            return Action.SKIP, "cancelled, and not on this calendar", None
+        if group.cancel_instances:
+            before, problem = self._before(
+                self.on_existing is OnExisting.REPLACE, notices
+            )
+            if before is None:
+                return Action.SKIP, problem, None
+            after = before
+            found = False
+            for original in group.cancel_instances:
+                after, changed = _edit_occurrence(after, original, None)
+                found = found or changed
+            if not found:
+                return Action.SKIP, "cancelled, and not on this calendar", None
+            return self._change(Action.CANCEL, before, after)
+        if self.record is not None and group.sequence < self.record.sequence:
+            return Action.SKIP, "the calendar has a newer version", None
+        before, problem = self._before(True, notices)
+        if before is None:
+            return Action.SKIP, problem, None
+        return self._change(Action.CANCEL, before, [])
 
-
-def _cancelled(event: IcalEvent) -> IcalEvent:
-    return event.model_copy(
-        update={"status": EventStatus.CANCELLED, "sequence": (event.sequence or 0) + 1}
-    )
-
-
-def _cancel_instances(
-    group: NormalizedGroup, existing: _Existing | None, ctx: Context
-) -> _Outcome:
-    master = existing.master if existing is not None else None
-    if master is None or master.dtstart is None:
-        return _Outcome(Action.SKIP, "not on this calendar, nothing to cancel")
-    length = (
-        (master.end - master.start)
-        if master.dtend is not None or master.duration is not None
-        else timedelta(0)
-    )
-    events: list[IcalEvent] = []
-    recurrence_ids: set[str | None] = set()
-    for instance in group.cancel_instances:
-        value = _like(instance, master.dtstart, ctx.local_tz)
-        recurrence_id = _recurrence_id(value)
-        recurrence_ids.add(recurrence_id)
-        events.append(
-            IcalEvent(
-                uid=master.uid,
-                dtstamp=group.dtstamp or ctx.now,
-                recurrence_id=recurrence_id,
-                dtstart=value,
-                dtend=value + length
-                if length
-                else (
-                    value + timedelta(days=1)
-                    if not isinstance(value, datetime)
-                    else value
-                ),
-                summary=master.summary,
-                status=EventStatus.CANCELLED,
-                sequence=group.sequence,
+    def _before(
+        self, overwrite: bool, notices: list[Notice]
+    ) -> tuple[list[EventData] | None, str | None]:
+        """Return what is on the calendar now, in a form undo can put back."""
+        if self.record is not None and self.record.matches(self.live):
+            return self.record.events, None
+        if not any(event.recurring for event in self.live):
+            return [EventData(event.uid, event.details) for event in self.live], None
+        if self.record is None or not self.record.events:
+            notices.append(
+                Notice("untracked", f"Skipped: {_UNTRACKED}", self.group.summary)
+            )
+            return None, _UNTRACKED
+        if not overwrite:
+            return None, (
+                "this repeating event was changed on the calendar since it was "
+                "imported. Choose Replace to use the file's version"
+            )
+        notices.append(
+            Notice(
+                "edited_series",
+                "This repeating event was changed on the calendar since it was "
+                "imported. Undo brings back the imported version, without "
+                "those changes",
+                self.group.summary,
             )
         )
-    return _Outcome(
-        Action.CANCEL,
-        blocks=render_events(events),
-        events=events,
-        drop_uid=master.uid,
-        drop_recurrence_ids=recurrence_ids,
-    )
+        return self.record.events, None
 
-
-def _like(
-    value: date | datetime, model: date | datetime, local_tz: ZoneInfo
-) -> date | datetime:
-    """Express an occurrence time the same way as the series it belongs to."""
-    if not isinstance(model, datetime):
-        if isinstance(value, datetime):
-            return (value.astimezone(local_tz) if value.tzinfo else value).date()
-        return value
-    if not isinstance(value, datetime):
-        value = datetime.combine(value, model.timetz())
-    if model.tzinfo is None:
-        return (
-            value.astimezone(local_tz).replace(tzinfo=None) if value.tzinfo else value
+    def _change(
+        self, action: Action, before: list[EventData], after: list[EventData]
+    ) -> _Plan:
+        group, old = self.group, self.record
+        record = Record(
+            sequence=max(group.sequence, old.sequence if old and before else 0),
+            dtstamp=group.dtstamp or (old.dtstamp if old else None),
+            events=after,
         )
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=model.tzinfo)
-    return value.astimezone(model.tzinfo)
+        return action, None, Change(group.uid, before, old, record)
+
+    def _cancelled_before(self) -> bool:
+        """Return True if a newer file already cancelled this event."""
+        return (
+            self.record is not None and not self.record.events and not self._is_newer()
+        )
+
+    def _is_newer(self) -> bool:
+        assert self.record is not None
+        if self.group.sequence != self.record.sequence:
+            return self.group.sequence > self.record.sequence
+        old, new = self.record.dtstamp, self.group.dtstamp
+        return old is not None and new is not None and new > old
 
 
-def _recurrence_id(value: date | datetime) -> str:
-    if isinstance(value, datetime):
-        return value.strftime("%Y%m%dT%H%M%S")
-    return value.strftime("%Y%m%d")
+def _edit_occurrence(
+    events: list[EventData], original: When, details: Details | None
+) -> tuple[list[EventData], bool]:
+    """Change (or with no details, remove) one occurrence of an event."""
+    result: list[EventData] = []
+    found = False
+    for event in events:
+        if event.rrule is None:
+            if not _is_occurrence(event, original):
+                result.append(event)
+                continue
+            found = True
+            if details is not None:
+                result.append(EventData(event.uid, details))
+            continue
+        value = _like(original, event.details.start)
+        until = as_datetime(value, _MIDNIGHT) + timedelta(days=1)
+        dates = {instant(start) for start, _ in event.base_occurrences(until)}
+        gone = {instant(item) for item in event.excluded}
+        if instant(value) not in dates or (details is None and instant(value) in gone):
+            result.append(event)
+            continue
+        found = True
+        result.append(
+            event.without(value)
+            if details is None
+            else event.with_moved(value, details)
+        )
+    return result, found
 
 
-def _is_newer(group: NormalizedGroup, existing: _Existing) -> bool:
-    if group.sequence != existing.sequence:
-        return group.sequence > existing.sequence
-    old, new = existing.dtstamp, group.dtstamp
-    if old is None or new is None:
-        return False
-    return _utc(new) > old
+_MIDNIGHT = datetime(2000, 1, 1, tzinfo=UTC)
 
 
-def _utc(value: datetime) -> datetime:
-    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+def _is_occurrence(event: EventData, original: When) -> bool:
+    """Return True if a separate event stands for this occurrence."""
+    if event.uid != base_uid(event.uid):
+        stamp = event.uid.rsplit("/", 1)[1]
+        if isinstance(original, datetime):
+            return stamp == original.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+        return stamp[:8] == original.strftime("%Y%m%d")
+    return instant(_like(original, event.details.start)) == instant(event.details.start)
 
 
-def _base_uid(uid: str) -> str:
-    return uid.split(EXPANDED_UID_SEPARATOR, 1)[0]
-
-
-def _missing_timezones(original: CalendarText, added: list[str]) -> list[str]:
-    present = {block.tzid for block in original.blocks if block.kind == "VTIMEZONE"}
-    needed: list[str] = []
-    for text in added:
-        for line in text.splitlines():
-            if ";TZID=" in line.upper():
-                key = (
-                    line.split("TZID=", 1)[1]
-                    .split(":", 1)[0]
-                    .split(";", 1)[0]
-                    .strip('"')
-                )
-                if key not in present and key not in needed:
-                    needed.append(key)
-    rendered = (render_timezone(key) for key in needed)
-    return [block for block in rendered if block is not None]
+def _like(value: When, model: When) -> When:
+    """Express an occurrence the way its series does: as a date or a time."""
+    if isinstance(model, datetime):
+        if isinstance(value, datetime):
+            return value.astimezone(model.tzinfo)
+        return datetime.combine(value, model.timetz())
+    return value.date() if isinstance(value, datetime) else value
 
 
 def _event_result(
-    group: NormalizedGroup, action: Action, reason: str | None, local_tz: ZoneInfo
+    group: NormalizedGroup, action: Action, reason: str | None
 ) -> EventResult:
     return EventResult(
         uid=group.uid,
         summary=group.summary,
-        start=_iso(group.start, local_tz),
-        end=_iso(group.end, local_tz),
+        start=group.start.isoformat() if group.start is not None else None,
+        end=group.end.isoformat() if group.end is not None else None,
         all_day=group.all_day,
         recurring=group.recurring,
         action=action,
         reason=reason,
     )
-
-
-def _iso(value: date | datetime | None, local_tz: ZoneInfo) -> str | None:
-    if value is None:
-        return None
-    if isinstance(value, datetime):
-        if value.tzinfo is None:
-            value = value.replace(tzinfo=local_tz)
-        return value.astimezone(local_tz).isoformat()
-    return value.isoformat()
-
-
-def _unique(items: Any) -> list[str]:
-    seen: list[str] = []
-    for item in items:
-        if item not in seen:
-            seen.append(item)
-    return seen
-
-
-__all__ = ["Action", "IcsImportError", "ImportResult", "OnExisting", "prepare_import"]

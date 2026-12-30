@@ -371,8 +371,3 @@ def _preference(zone: ZoneInfo) -> tuple[int, int, str]:
     preferred = _PREFERRED.index(key) if key in _PREFERRED else len(_PREFERRED)
     canonical = 0 if key in _windows_targets() else 1
     return (preferred, canonical, key)
-
-
-def has_dst(zone: ZoneInfo, around: datetime) -> bool:
-    """Return True if the zone's offset changes during the years around a date."""
-    return not _is_constant_offset(zone, around)

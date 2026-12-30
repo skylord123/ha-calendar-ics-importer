@@ -1,61 +1,71 @@
-"""Turn source events into clean events that Local Calendar stores safely.
+"""Turn source events into events Home Assistant's calendar methods can store.
 
-Local Calendar reads and writes its file with the `ical` library, which has a
-few serialization bugs (see the README in this folder). Every event we write is
-first reduced to a shape that `ical` round-trips exactly:
+Those methods take a title, a start and end, a description, a location and a
+repeat rule, and Local Calendar keeps the times as local wall-clock time. So:
 
-* all-day events use DATE values;
-* one-off timed events are stored in UTC;
-* recurring events keep their IANA time zone (so DST is right), except for
-  zones that sit at UTC+0 (written as UTC by `ical`), which are stored as
-  floating local time when they are Home Assistant's own zone, or expanded
-  into separate events otherwise;
-* floating events stay floating, like events created in Home Assistant;
-* anything that cannot be represented safely is expanded into one event per
-  occurrence, which keeps every time exact.
+* one-off events are converted to Home Assistant's time zone;
+* a repeating event stays one repeating event only if its rule, read in Home
+  Assistant's time zone, gives exactly the occurrences the file describes;
+* any other repeating event becomes one event per occurrence, which keeps every
+  time exact;
+* a time that can't be told apart once stored (the second pass through the hour
+  that repeats when clocks go back) is left out, with a warning.
 """
 
-from collections.abc import Iterable
-from dataclasses import dataclass, field
-from datetime import UTC, date, datetime, time, timedelta, tzinfo
-from enum import StrEnum
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field, replace
+from datetime import UTC, date, datetime, time, timedelta
 import re
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from icalendar import Alarm, Calendar, Event, vCalAddress, vRecur
+from icalendar import Calendar, vRecur
 from icalendar.cal import Component
 import recurring_ical_events
 
 from .errors import Notice
+from .model import (
+    EXPANDED_UID_SEPARATOR,
+    Details,
+    EventData,
+    Occurrence,
+    When,
+    as_datetime,
+    end_or_default,
+    instant,
+    is_exact,
+    length,
+)
 from .parse import SourceGroup
-from .timezones import FLOATING, Zone, ZoneKind, has_dst, iana_from_name, zone_of
+from .timezones import ZoneKind, iana_from_name, zone_of
 
 SUB_DAILY = {"HOURLY", "MINUTELY", "SECONDLY"}
-VALID_STATUS = {"CONFIRMED", "TENTATIVE", "CANCELLED"}
-VALID_TRANSP = {"OPAQUE", "TRANSPARENT"}
-EXPANDED_UID_SEPARATOR = "/ics-importer/"
-MAX_EXPANDED = 1000
-EXPAND_PAST = timedelta(days=365)
-EXPAND_FUTURE = timedelta(days=730)
-EXPAND_SUB_DAILY = timedelta(days=90)
+RULE_PARTS = {
+    "FREQ",
+    "INTERVAL",
+    "COUNT",
+    "UNTIL",
+    "BYDAY",
+    "BYMONTHDAY",
+    "BYMONTH",
+    "BYSETPOS",
+    "WKST",
+}
+WEEKDAYS = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+# How far ahead a repeating event is compared with the file.
+CHECK_FUTURE = timedelta(days=366 * 3)
+# The part of a never-ending event that is written as separate events.
+EXPAND_PAST = timedelta(days=30)
+EXPAND_FUTURE = timedelta(days=366)
+EXPAND_SUB_DAILY = timedelta(days=30)
+MAX_EXPANDED = 400
 MAX_TEXT = 20000
-MAX_EXTRA = 4000
+NO_TITLE = "(no title)"
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-# Properties copied as they are (after the checks below). Anything else that
-# is not an X- property is dropped, which keeps unknown IANA properties from
-# tripping the stricter parser Local Calendar uses.
-_TEXT_PROPS = ("SUMMARY", "DESCRIPTION", "LOCATION")
-
-
-class Shape(StrEnum):
-    """How an event's times are written to Local Calendar."""
-
-    ALL_DAY = "all_day"
-    UTC = "utc"
-    ZONED = "zoned"
-    FLOATING = "floating"
+_REPEATED_HOUR = (
+    "it falls in the hour that repeats when clocks go back, "
+    "which Local Calendar can't store exactly"
+)
 
 
 @dataclass(slots=True)
@@ -68,198 +78,411 @@ class Context:
 
 
 @dataclass(slots=True)
-class Rep:
-    """The chosen representation for one series."""
-
-    shape: Shape
-    zone: ZoneInfo | None = None  # the zone for ZONED, the wall-clock zone for FLOATING
-    source: Zone = FLOATING
-
-
-@dataclass(slots=True)
 class NormalizedGroup:
-    """One source event (with its overrides), ready to render."""
+    """One source event (with its changed occurrences), ready to import."""
 
     uid: str
-    components: list[Event]
     summary: str
-    start: date | datetime | None
-    end: date | datetime | None
-    all_day: bool
-    recurring: bool
+    events: list[EventData] = field(default_factory=list)
+    start: When | None = None
+    end: When | None = None
+    recurring: bool = False
     sequence: int = 0
     dtstamp: datetime | None = None
     status_cancelled: bool = False
-    expanded: bool = False
-    cancel_instances: list[date | datetime] = field(default_factory=list)
-    cancel_whole: bool = False
+    # Cancelled or changed occurrences of a series the file doesn't include.
+    cancel_instances: list[When] = field(default_factory=list)
+    change_instances: list[tuple[When, Details]] = field(default_factory=list)
+    problem: str | None = None
     notices: list[Notice] = field(default_factory=list)
 
+    @property
+    def all_day(self) -> bool:
+        """Return True for an all-day event."""
+        return self.start is not None and not isinstance(self.start, datetime)
 
-def normalize_group(group: SourceGroup, ctx: Context) -> NormalizedGroup | None:
-    """Normalize one UID group. Returns None when there is nothing usable."""
-    normalizer = _GroupNormalizer(group, ctx)
-    return normalizer.run()
+
+class _CannotRepeatError(Exception):
+    """The repeat rule has to be written as separate events."""
+
+
+@dataclass(slots=True)
+class _SourceOccurrence:
+    details: Details
+    # When the occurrence falls in the series, before it was moved.
+    original: When
+
+
+def normalize_group(group: SourceGroup, ctx: Context) -> NormalizedGroup:
+    """Normalize one UID group."""
+    return _GroupNormalizer(group, ctx).run()
 
 
 class _GroupNormalizer:
     def __init__(self, group: SourceGroup, ctx: Context) -> None:
         self.group = group
         self.ctx = ctx
-        self.notices: list[Notice] = []
         self.x_wr_zone: ZoneInfo | None = None
         if group.x_wr_timezone:
             self.x_wr_zone = iana_from_name(group.x_wr_timezone)
         self.tz_map: dict[int, ZoneInfo] = {}
+        first = group.master or next(iter(group.overrides), None)
+        self.result = NormalizedGroup(
+            uid=group.uid,
+            summary=_text(first, "SUMMARY") or NO_TITLE,
+            sequence=max(
+                (
+                    _int(component.get("SEQUENCE"))
+                    for component in (
+                        [group.master] if group.master is not None else group.overrides
+                    )
+                ),
+                default=0,
+            ),
+            dtstamp=self._stamp(first) if first is not None else None,
+            status_cancelled=ctx.method == "CANCEL"
+            or str(_first(first, "STATUS") or "").strip().upper() == "CANCELLED",
+        )
 
     # -- entry point -----------------------------------------------------
 
-    def run(self) -> NormalizedGroup | None:
+    def run(self) -> NormalizedGroup:
+        result = self.result
         master = self.group.master
-        summary = _text(master, "SUMMARY") if master is not None else None
-        if summary is None and self.group.overrides:
-            summary = _text(self.group.overrides[0], "SUMMARY")
-        self.summary = summary or "(no title)"
-        cancel_file = self.ctx.method == "CANCEL"
-
         if master is None:
-            if cancel_file:
-                return self._cancel_instances_only()
-            return self._orphan_overrides()
-
+            return self._instances_only()
         start = self._value(master, "DTSTART")
         if start is None:
-            if cancel_file:
-                return NormalizedGroup(
-                    uid=self.group.uid,
-                    components=[],
-                    summary=self.summary,
-                    start=None,
-                    end=None,
-                    all_day=False,
-                    recurring=False,
-                    sequence=_int(master.get("SEQUENCE")),
-                    dtstamp=self._stamp(master),
-                    cancel_whole=True,
-                    notices=self.notices,
-                )
-            self.notices.append(
-                Notice("no_start", "Skipped: the event has no start time", self.summary)
+            if self.ctx.method != "CANCEL":
+                self._notice("no_start", "Skipped: the event has no start time")
+                result.problem = "it has no start time"
+            return result
+        self._map_zone(master, start)
+        start = self._value(master, "DTSTART")
+        assert start is not None
+
+        rules = _as_list(master.get("RRULE"))
+        if len(rules) > 1:
+            self._notice("multiple_rrules", "Only the first repeat rule was kept")
+            master["RRULE"] = rules[0]
+        result.recurring = bool(rules) or master.get("RDATE") is not None
+        details = self._details(master)
+        result.start, result.end = details.start, details.end
+        if result.status_cancelled:
+            return result
+
+        if not result.recurring:
+            if is_exact(details.start) and is_exact(details.end):
+                result.events = [EventData(self.group.uid, details)]
+            else:
+                self._notice("repeated_hour", f"Skipped: {_REPEATED_HOUR}")
+                result.problem = _REPEATED_HOUR
+            return result
+
+        rule = rules[0] if rules else None
+        freq = str(rule.get("FREQ", [""])[0]).upper() if rule is not None else ""
+        try:
+            result.events = [self._series(master, rule, freq, start, details)]
+        except _CannotRepeatError as err:
+            self._expand(str(err), freq, start)
+        except ValueError, TypeError, OverflowError:
+            self._expand("Local Calendar can't store how it repeats", freq, start)
+        return result
+
+    # -- repeating events --------------------------------------------------
+
+    def _series(
+        self,
+        master: Component,
+        rule: vRecur | None,
+        freq: str,
+        start: When,
+        details: Details,
+    ) -> EventData:
+        """Return the series as one repeating event, or raise _CannotRepeatError."""
+        if freq in SUB_DAILY:
+            raise _CannotRepeatError(
+                "Home Assistant calendars can't repeat more often than daily"
             )
-            return self._empty()
-
-        rrules = _as_list(master.get("RRULE"))
-        if len(rrules) > 1:
-            self.notices.append(
-                Notice(
-                    "multiple_rrules",
-                    "Only the first repeat rule was kept",
-                    self.summary,
-                )
+        if rule is None or master.get("RDATE") is not None:
+            raise _CannotRepeatError("it repeats on a list of extra dates")
+        if any(_range_future(override) for override in self.group.overrides):
+            raise _CannotRepeatError(
+                "it changes all later occurrences from one date on"
             )
-        rrule: vRecur | None = rrules[0] if rrules else None
-        rdates = list(self._date_list(master, "RDATE"))
-        recurring = rrule is not None or bool(rdates)
-        freq = str(rrule.get("FREQ", [""])[0]).upper() if rrule is not None else ""
+        event = EventData(
+            self.group.uid, details, rrule=self._rule(rule, start, details)
+        )
+        excluded = {
+            instant(value): value
+            for value in (
+                self._local(item, isinstance(start, datetime), like=start)
+                for item in self._dates(master, "EXDATE")
+            )
+        }
+        moved: dict[str, tuple[When, Details]] = {}
+        for override in self.group.overrides:
+            raw = self._value(override, "RECURRENCE-ID")
+            if raw is None:
+                continue
+            original = self._local(raw, isinstance(start, datetime), like=start)
+            if _is_cancelled(override):
+                excluded[instant(original)] = original
+            else:
+                moved[instant(original)] = (
+                    original,
+                    self._details(self._complete(override)),
+                )
 
-        source = self._zone(master, start)
-        rep, why_expand = self._choose(start, source, recurring, freq)
-        if recurring and why_expand is None:
-            if any(isinstance(v, tuple) for v in rdates):
-                why_expand = "it repeats on extra dates given as time periods"
-            elif any(_range_future(o) for o in self.group.overrides):
-                why_expand = "it changes all later occurrences from one date on"
-        if why_expand is not None:
-            return self._expand(why_expand, freq)
+        until = max(self.ctx.now, as_datetime(details.start, self.ctx.now))
+        until += CHECK_FUTURE
+        dates = {instant(value) for value, _ in event.base_occurrences(until)}
+        event = replace(
+            event,
+            excluded=tuple(
+                value
+                for key, value in sorted(excluded.items())
+                if key in dates and key not in moved
+            ),
+            moved=tuple(moved[key] for key in sorted(moved)),
+        )
+        # The real test: does it show exactly what the file describes?
+        if event.occurrences(until) != self._expected(details.start, until):
+            raise _CannotRepeatError(self._why_different(start))
+        if not all(
+            is_exact(value)
+            for original, new in event.moved
+            for value in (original, new.start, new.end)
+        ):
+            raise _CannotRepeatError(_REPEATED_HOUR)
+        return event
 
-        components = [self._clean(master, rep, rrule=rrule, rdates=rdates)]
-        overrides = (self._clean_override(o, rep, master) for o in self.group.overrides)
-        components.extend(comp for comp in overrides if comp is not None)
-        first = components[0]
-        status = str(master.get("STATUS", "")).strip().upper()
-        return NormalizedGroup(
-            uid=self.group.uid,
-            components=components,
-            summary=self.summary,
-            start=first["DTSTART"].dt,
-            end=_end_of(first),
-            all_day=rep.shape is Shape.ALL_DAY,
-            recurring=recurring,
-            sequence=_int(master.get("SEQUENCE")),
-            dtstamp=self._stamp(master),
-            status_cancelled=status == "CANCELLED" or cancel_file,
-            notices=self.notices,
+    def _expected(self, start: When, until: datetime) -> list[Occurrence]:
+        """Return the file's own occurrences, computed independently."""
+        result = {
+            (
+                item.details.summary,
+                instant(item.details.start),
+                instant(item.details.end),
+            )
+            for item in self._source_occurrences(
+                as_datetime(start, until.astimezone(self.ctx.local_tz))
+                - timedelta(days=366),
+                until,
+            )
+        }
+        return sorted(result, key=lambda item: (item[1], item[0], item[2]))
+
+    def _why_different(self, start: When) -> str:
+        if isinstance(start, datetime) and start.tzinfo is not None:
+            gaps = {
+                (start.tzinfo.utcoffset(day) or timedelta(0))
+                - (self.ctx.local_tz.utcoffset(day) or timedelta(0))
+                for day in (
+                    datetime(start.year, 1, 1) + timedelta(days=5 * n)
+                    for n in range(74)
+                )
+            }
+            if len(gaps) > 1:
+                return (
+                    "its time zone changes its clocks on different dates than "
+                    "Home Assistant's"
+                )
+        return "Local Calendar can't store how it repeats"
+
+    def _rule(self, rule: vRecur, start: When, details: Details) -> str:
+        """Return the repeat rule in Home Assistant's time zone."""
+        parts = {str(key).upper(): list(values) for key, values in rule.items()}
+        if isinstance(start, datetime):
+            # Exporters sometimes repeat the start's own time in the rule.
+            for name, value in (
+                ("BYHOUR", start.hour),
+                ("BYMINUTE", start.minute),
+                ("BYSECOND", start.second),
+            ):
+                if [int(item) for item in parts.get(name, ())] == [value]:
+                    del parts[name]
+        if unknown := set(parts) - RULE_PARTS:
+            raise _CannotRepeatError(
+                f"its repeat rule uses {', '.join(sorted(unknown))}"
+            )
+        if isinstance(start, datetime):
+            days = (details.start.toordinal() - start.toordinal()) % 7
+            if days and "BYDAY" in parts:
+                # The local weekday differs, such as Monday 00:30 in New York.
+                parts["BYDAY"] = [_shift_day(day, days) for day in parts["BYDAY"]]
+                parts["WKST"] = [
+                    _shift_day(day, days) for day in parts.get("WKST", ["MO"])
+                ]
+        if "UNTIL" in parts:
+            until = self._map_tz(parts["UNTIL"][0])
+            if isinstance(start, datetime):
+                if not isinstance(until, datetime):
+                    # A date means "through that day".
+                    until = datetime.combine(
+                        until, time(23, 59, 59), tzinfo=start.tzinfo
+                    )
+                local = self._local(until, timed=True, like=start)
+                assert isinstance(local, datetime)
+                until = local.replace(tzinfo=None)
+            else:
+                until = self._local(until, timed=False)
+            parts["UNTIL"] = [until]
+            parts.pop("COUNT", None)
+        text: str = vRecur(parts).to_ical().decode()
+        return text
+
+    def _source_occurrences(
+        self, window_start: datetime, window_end: datetime
+    ) -> Iterator[_SourceOccurrence]:
+        """Yield the file's occurrences, as recurring-ical-events reads them."""
+        calendar = Calendar()
+        for vtimezone in self.group.vtimezones.values():
+            calendar.add_component(vtimezone)
+        if self.group.master is not None:
+            calendar.add_component(self.group.master)
+        for override in self.group.overrides:
+            calendar.add_component(self._complete(override))
+        query = recurring_ical_events.of(calendar)
+        for occurrence in query.between(window_start, window_end):
+            start = self._value(occurrence, "DTSTART")
+            if start is None or _is_cancelled(occurrence):
+                continue
+            details = self._details(occurrence)
+            original = self._value(occurrence, "RECURRENCE-ID")
+            yield _SourceOccurrence(
+                details,
+                self._local(original, isinstance(details.start, datetime), like=start)
+                if original is not None
+                else details.start,
+            )
+
+    def _expand(self, reason: str, freq: str, start: When) -> None:
+        """Write each occurrence as its own event, with exact times."""
+        master = self.group.master
+        assert master is not None
+        now = self.ctx.now
+        first = as_datetime(
+            self._local(start, isinstance(start, datetime)),
+            now.astimezone(self.ctx.local_tz),
+        )
+        if finite := _is_finite(master):
+            window = (first - timedelta(days=366), max(now, first) + timedelta(3660))
+        else:
+            ahead = EXPAND_SUB_DAILY if freq in SUB_DAILY else EXPAND_FUTURE
+            behind = timedelta(days=1) if freq in SUB_DAILY else EXPAND_PAST
+            window = (max(now - behind, first), max(now, first) + ahead)
+        occurrences = sorted(
+            self._source_occurrences(*window),
+            key=lambda item: instant(item.details.start),
+        )
+        capped = len(occurrences) > MAX_EXPANDED
+        events: dict[str, EventData] = {}
+        for item in occurrences[:MAX_EXPANDED]:
+            if not is_exact(item.details.start) or not is_exact(item.details.end):
+                self._notice(
+                    "repeated_hour",
+                    f"Skipped the occurrence on {item.details.start:%Y-%m-%d}: "
+                    f"{_REPEATED_HOUR}",
+                )
+                continue
+            uid = self._occurrence_uid(item.original)
+            if uid in events:
+                uid = self._occurrence_uid(item.details.start)
+            events[uid] = EventData(uid, item.details)
+        result = self.result
+        result.events = list(events.values())
+        if not result.events:
+            result.problem = "it has no occurrences to import"
+            return
+        result.start = result.events[0].details.start
+        result.end = result.events[0].details.end
+        last = result.events[-1].details.start
+        through = "" if finite and not capped else f", through {last:%Y-%m-%d} only,"
+        self._notice(
+            "expanded",
+            f"Imported as {len(result.events)} separate events{through} "
+            f"because {reason}",
         )
 
-    # -- representation ---------------------------------------------------
+    def _occurrence_uid(self, original: When) -> str:
+        stamp = (
+            original.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+            if isinstance(original, datetime)
+            else original.strftime("%Y%m%d")
+        )
+        return f"{self.group.uid}{EXPANDED_UID_SEPARATOR}{stamp}"
 
-    def _zone(self, component: Component, value: date | datetime) -> Zone:
-        if not isinstance(value, datetime):
-            return FLOATING
-        prop = component.get("DTSTART")
-        tzid = None
-        if prop is not None and hasattr(prop, "params"):
-            tzid = prop.params.get("TZID")
-        x_lic = None
-        vtz = self.group.vtimezones.get(str(tzid)) if tzid else None
-        if vtz is not None and (lic := vtz.get("X-LIC-LOCATION")) is not None:
-            x_lic = str(lic)
-        zone = zone_of(value, str(tzid) if tzid else None, x_lic, vtz)
+    # -- occurrences without their series ------------------------------------
+
+    def _instances_only(self) -> NormalizedGroup:
+        """Read changed or cancelled occurrences sent without the series."""
+        result = self.result
+        for override in self.group.overrides:
+            raw = self._value(override, "RECURRENCE-ID")
+            if raw is None:
+                continue
+            original = self._local(raw, isinstance(raw, datetime))
+            if self.ctx.method == "CANCEL" or _is_cancelled(override):
+                result.cancel_instances.append(original)
+                continue
+            details = self._details(self._complete(override))
+            if is_exact(details.start) and is_exact(details.end):
+                result.change_instances.append((original, details))
+                result.events.append(EventData(self._occurrence_uid(original), details))
+            else:
+                self._notice("repeated_hour", f"Skipped: {_REPEATED_HOUR}")
+                result.problem = _REPEATED_HOUR
+        result.status_cancelled = not result.events and bool(result.cancel_instances)
+        if result.events:
+            result.start = result.events[0].details.start
+            result.end = result.events[0].details.end
+        elif result.cancel_instances:
+            result.start = result.cancel_instances[0]
+            result.recurring = True
+        return result
+
+    def _complete(self, override: Component) -> Component:
+        """Fill in what some exporters leave out of a changed occurrence."""
+        if override.get("DTSTART") is None:
+            override = override.copy()
+            override.add("DTSTART", override["RECURRENCE-ID"].dt)
         if (
-            zone.kind is ZoneKind.IANA
-            and value.tzinfo is not zone.tz
-            and value.tzinfo is not None
+            self.group.master is not None
+            and override.get("DTEND") is None
+            and override.get("DURATION") is None
         ):
-            # The custom zone has exactly the IANA zone's rules: use the IANA
-            # zone from here on (same wall-clock times, and much faster).
+            master = self._details(self.group.master)
+            override = override.copy()
+            override.add("DURATION", length(master))
+        return override
+
+    # -- reading values ------------------------------------------------------
+
+    def _notice(self, code: str, message: str) -> None:
+        self.result.notices.append(Notice(code, message, self.result.summary))
+
+    def _map_zone(self, component: Component, value: When) -> None:
+        """Use the real IANA zone behind a custom zone with the same rules."""
+        if not isinstance(value, datetime) or value.tzinfo is None:
+            return
+        params = getattr(component.get("DTSTART"), "params", {})
+        tzid = params.get("TZID")
+        vtimezone = self.group.vtimezones.get(str(tzid)) if tzid else None
+        location = vtimezone.get("X-LIC-LOCATION") if vtimezone is not None else None
+        zone = zone_of(
+            value,
+            str(tzid) if tzid else None,
+            str(location) if location is not None else None,
+            vtimezone,
+        )
+        if zone.kind is ZoneKind.IANA and value.tzinfo is not zone.tz:
             self.tz_map[id(value.tzinfo)] = zone.tz  # type: ignore[assignment]
-        return zone
 
-    def _choose(
-        self, start: date | datetime, source: Zone, recurring: bool, freq: str
-    ) -> tuple[Rep, str | None]:
-        if not isinstance(start, datetime):
-            return Rep(Shape.ALL_DAY, source=source), None
-        if recurring and freq in SUB_DAILY:
-            return Rep(
-                Shape.UTC, source=source
-            ), "Home Assistant calendars cannot repeat more often than daily"
-        kind = source.kind
-        if not recurring:
-            if kind is ZoneKind.FLOATING:
-                return Rep(Shape.FLOATING, self.ctx.local_tz, source), None
-            return Rep(Shape.UTC, source=source), None
-        if kind is ZoneKind.FLOATING:
-            return Rep(Shape.FLOATING, self.ctx.local_tz, source), None
-        if kind in (ZoneKind.UTC, ZoneKind.FIXED):
-            return Rep(Shape.UTC, source=source), None
-        if kind is ZoneKind.UNKNOWN:
-            return Rep(
-                Shape.UTC, source=source
-            ), "its time zone does not match any known zone"
-        zone = source.tz
-        assert isinstance(zone, ZoneInfo)
-        if start.astimezone(zone).utcoffset() == timedelta(0):
-            # Local Calendar's file format writes any time at UTC+0 as UTC,
-            # which would move summer occurrences by an hour.
-            if not has_dst(zone, start):
-                return Rep(Shape.UTC, source=source), None
-            if zone.key == self.ctx.local_tz.key:
-                return Rep(Shape.FLOATING, zone, source), None
-            return Rep(Shape.UTC, source=source), (
-                f"its time zone ({zone.key}) is stored unreliably by Local Calendar in winter"
-            )
-        return Rep(Shape.ZONED, zone, source), None
-
-    def _value(self, component: Component, name: str) -> date | datetime | None:
-        prop = component.get(name)
-        if isinstance(prop, list):
-            prop = prop[0] if prop else None
-        if prop is None:
-            return None
-        value = getattr(prop, "dt", None)
-        if isinstance(value, (date, datetime)):
-            mapped: date | datetime = self._map_tz(value)
+    def _value(self, component: Component, name: str) -> When | None:
+        value = getattr(_first(component, name), "dt", None)
+        if isinstance(value, date):
+            mapped: When = self._map_tz(value)
             return mapped
         return None
 
@@ -267,527 +490,94 @@ class _GroupNormalizer:
         if not isinstance(value, datetime):
             return value
         if value.tzinfo is None:
-            if self.x_wr_zone is not None:
-                return value.replace(tzinfo=self.x_wr_zone)
-            return value
+            return value.replace(tzinfo=self.x_wr_zone or self.ctx.local_tz)
         if (mapped := self.tz_map.get(id(value.tzinfo))) is not None:
             return value.replace(tzinfo=mapped)
         return value
 
-    def _date_list(self, component: Component, name: str) -> Iterable[Any]:
+    def _dates(self, component: Component, name: str) -> Iterable[When]:
         for prop in _as_list(component.get(name)):
             for item in getattr(prop, "dts", ()):
-                value = item.dt
-                if isinstance(value, tuple):
-                    yield tuple(self._map_tz(part) for part in value)
-                else:
-                    yield self._map_tz(value)
+                if isinstance(item.dt, date):
+                    yield self._map_tz(item.dt)
 
-    def _convert(
-        self, value: date | datetime, rep: Rep, like: date | datetime | None = None
-    ) -> date | datetime:
-        """Convert a source value to the series representation."""
-        if rep.shape is Shape.ALL_DAY:
+    def _local(self, value: When, timed: bool, like: When | None = None) -> When:
+        """Convert a source time to Home Assistant's time zone."""
+        if not timed:
             if isinstance(value, datetime):
-                if value.tzinfo is not None:
-                    value = value.astimezone(self.ctx.local_tz)
-                return value.date()
+                return value.astimezone(self.ctx.local_tz).date()
             return value
         if not isinstance(value, datetime):
-            # A DATE where a DATE-TIME is expected: use the series' time of day.
-            clock = like.timetz() if isinstance(like, datetime) else time(0)
-            value = datetime.combine(value, clock.replace(tzinfo=None))
-            if isinstance(like, datetime) and like.tzinfo is not None:
-                value = value.replace(tzinfo=like.tzinfo)
-        if rep.shape is Shape.FLOATING:
-            if value.tzinfo is not None:
-                return value.astimezone(rep.zone).replace(tzinfo=None)
+            # A date where a time is expected: use the series' time of day.
+            clock = like if isinstance(like, datetime) else None
+            value = datetime.combine(
+                value,
+                clock.time() if clock is not None else time(0),
+                tzinfo=clock.tzinfo if clock is not None else self.ctx.local_tz,
+            )
+        if value.tzinfo is self.ctx.local_tz:
             return value
-        if value.tzinfo is None:
-            # A floating value inside a zoned series means the series' zone.
-            if isinstance(like, datetime) and like.tzinfo is not None:
-                value = value.replace(tzinfo=like.tzinfo)
-            else:
-                value = value.replace(tzinfo=self.ctx.local_tz)
-        if rep.shape is Shape.ZONED:
-            return value.astimezone(rep.zone)
-        return value.astimezone(UTC)
+        return value.astimezone(self.ctx.local_tz)
 
-    # -- building clean components ----------------------------------------
-
-    def _times(
-        self, source: Component, rep: Rep
-    ) -> tuple[date | datetime, date | datetime | None, timedelta | None]:
+    def _details(self, source: Component) -> Details:
         start = self._value(source, "DTSTART")
         assert start is not None
+        timed = isinstance(start, datetime)
         end = self._value(source, "DTEND")
-        duration_prop = source.get("DURATION")
-        duration = (
-            getattr(duration_prop, "dt", None) if duration_prop is not None else None
+        duration = getattr(_first(source, "DURATION"), "dt", None)
+        if end is None and isinstance(duration, timedelta):
+            end = _after(start, duration)
+        elif end is not None and isinstance(end, datetime) is not timed:
+            end = self._local(end, timed, like=start) if timed else end
+        new_start = self._local(start, timed)
+        new_end = end_or_default(
+            new_start, self._local(end, timed, like=start) if end is not None else None
         )
-        if not isinstance(duration, timedelta):
-            duration = None
-        new_start = self._convert(start, rep)
-        if end is not None and end == start and isinstance(start, datetime):
-            return new_start, new_start, None
-        if end is not None:
-            new_end: date | datetime | None = self._convert(end, rep, like=start)
-            if type(new_end) is not type(new_start):
-                new_end = None
-            if new_end is not None and new_end <= new_start:
-                if rep.shape is Shape.ALL_DAY:
-                    if new_end < new_start:
-                        self.notices.append(
-                            Notice(
-                                "end_before_start",
-                                "The end was before the start; made it a one-day event",
-                                self.summary,
-                            )
-                        )
-                    new_end = new_start + timedelta(days=1)
-                else:
-                    if new_end < new_start:
-                        self.notices.append(
-                            Notice(
-                                "end_before_start",
-                                "The end was before the start; ends at the start time instead",
-                                self.summary,
-                            )
-                        )
-                    new_end = new_start
-            return new_start, new_end, None
-        if duration is not None:
-            if duration < timedelta(0):
-                self.notices.append(
-                    Notice(
-                        "negative_duration",
-                        "The length was negative; ends at the start time instead",
-                        self.summary,
-                    )
-                )
-                duration = timedelta(0)
-            if rep.shape is Shape.ALL_DAY:
-                days = max(1, duration.days)
-                return new_start, new_start + timedelta(days=days), None
-            return new_start, None, duration
-        if rep.shape is Shape.ALL_DAY:
-            return new_start, new_start + timedelta(days=1), None
-        return new_start, None, None
-
-    def _clean(
-        self,
-        source: Component,
-        rep: Rep,
-        *,
-        rrule: vRecur | None = None,
-        rdates: list[Any] | None = None,
-        uid: str | None = None,
-    ) -> Event:
-        event = Event()
-        event.add("UID", uid or self.group.uid)
-        event.add("DTSTAMP", self._stamp(source) or self.ctx.now)
-        start, end, duration = self._times(source, rep)
-        event.add("DTSTART", start)
-        if end is not None:
-            event.add("DTEND", end)
-        elif duration is not None:
-            event.add("DURATION", duration)
-        if rrule is not None:
-            event.add("RRULE", self._rrule(rrule, rep, start))
-            for exdate in self._date_list(source, "EXDATE"):
-                event.add(
-                    "EXDATE",
-                    self._convert(exdate, rep, like=self._value(source, "DTSTART")),
-                )
-        if rdates:
-            for rdate in rdates:
-                value = self._convert(rdate, rep, like=self._value(source, "DTSTART"))
-                # Local Calendar writes an RDATE with a TZID in a form it
-                # cannot read back, so zoned extra dates are stored in UTC.
-                if isinstance(value, datetime) and value.tzinfo is not None:
-                    value = value.astimezone(UTC)
-                event.add("RDATE", value)
-        self._copy_details(source, event, start, end, duration)
-        return event
-
-    def _clean_override(
-        self, override: Component, rep: Rep, master: Component
-    ) -> Event | None:
-        recurrence = self._value(override, "RECURRENCE-ID")
-        if recurrence is None:
-            return None
-        master_start = self._value(master, "DTSTART")
-        recurrence_id = self._convert(recurrence, rep, like=master_start)
-        if self._value(override, "DTSTART") is None:
-            # Some exporters leave DTSTART out of an override; it then starts at
-            # the occurrence it replaces and keeps the series' length.
-            override = override.copy()
-            override.add("DTSTART", recurrence)
-        event = self._clean(override, rep)
-        if (
-            "DTEND" not in event
-            and "DURATION" not in event
-            and (length := self._master_length(master, rep)) is not None
+        if instant(new_end) < instant(new_start) or (
+            not timed and new_end == new_start
         ):
-            if rep.shape is Shape.ALL_DAY:
-                event.add("DTEND", event["DTSTART"].dt + max(length, timedelta(days=1)))
-            else:
-                event.add("DURATION", length)
-        # Written without a zone: Local Calendar matches overrides to
-        # occurrences by their wall-clock time in the series' zone.
-        if isinstance(recurrence_id, datetime):
-            recurrence_id = recurrence_id.replace(tzinfo=None)
-        event.add("RECURRENCE-ID", recurrence_id)
-        return event
-
-    def _master_length(self, master: Component, rep: Rep) -> timedelta | None:
-        start, end, duration = self._times(master, rep)
-        if duration is not None:
-            return duration
-        if end is not None:
-            return end - start
-        return None
-
-    def _rrule(self, rrule: vRecur, rep: Rep, start: date | datetime) -> vRecur:
-        rule = vRecur({key: list(values) for key, values in rrule.items()})
-        if "UNTIL" in rule:
-            until = rule["UNTIL"][0]
-            if (
-                isinstance(until, datetime)
-                and until.tzinfo is None
-                and self.x_wr_zone is not None
-            ):
-                until = until.replace(tzinfo=self.x_wr_zone)
-            if rep.shape is Shape.ALL_DAY:
-                new_until: date | datetime = self._convert(until, rep)
-            elif not isinstance(until, datetime):
-                # A DATE UNTIL on a timed series means "through that day".
-                new_until = self._convert(
-                    datetime.combine(until, time(23, 59, 59)), rep, like=start
+            if new_end != new_start:
+                self._notice(
+                    "end_before_start",
+                    "The end was before the start; ends at the start time instead"
+                    if timed
+                    else "The end was before the start; made it a one-day event",
                 )
-            else:
-                new_until = self._convert(until, rep, like=start)
-            if rep.shape is Shape.ZONED and isinstance(new_until, datetime):
-                new_until = new_until.astimezone(UTC)
-            rule["UNTIL"] = [new_until]
-            rule.pop("COUNT", None)
-        return rule
-
-    def _copy_details(
-        self,
-        source: Component,
-        event: Event,
-        start: date | datetime,
-        end: date | datetime | None,
-        duration: timedelta | None,
-    ) -> None:
-        for name in _TEXT_PROPS:
-            if (text := _text(source, name)) is not None:
-                event.add(name, text[:MAX_TEXT])
-        status = str(source.get("STATUS", "")).strip().upper()
-        if self.ctx.method == "CANCEL":
-            status = "CANCELLED"
-        if status in VALID_STATUS:
-            event.add("STATUS", status)
-        transp = str(source.get("TRANSP", "")).strip().upper()
-        if transp in VALID_TRANSP:
-            event.add("TRANSP", transp)
-        if (klass := _text(source, "CLASS")) is not None:
-            event.add("CLASS", klass.upper())
-        if source.get("SEQUENCE") is not None:
-            event.add("SEQUENCE", max(0, _int(source.get("SEQUENCE"))))
-        if source.get("PRIORITY") is not None:
-            event.add("PRIORITY", min(9, max(0, _int(source.get("PRIORITY")))))
-        if (geo := _geo(source.get("GEO"))) is not None:
-            event.add("GEO", geo)
-        if (url := _text(source, "URL")) is not None and _is_uri(url):
-            event.add("URL", url)
-        categories = _categories(source)
-        if categories:
-            event.add("CATEGORIES", categories)
-        for name in ("CREATED", "LAST-MODIFIED"):
-            value = self._value(source, name)
-            if isinstance(value, datetime):
-                event.add(
-                    name,
-                    value.astimezone(UTC)
-                    if value.tzinfo
-                    else value.replace(tzinfo=UTC),
-                )
-        if (organizer := _address(source.get("ORGANIZER"))) is not None:
-            event.add("ORGANIZER", organizer, encode=False)
-        for attendee in _as_list(source.get("ATTENDEE")):
-            if (address := _address(attendee)) is not None:
-                event.add("ATTENDEE", address, encode=False)
-        _copy_extras(source, event)
-        for alarm in source.walk("VALARM"):
-            if (clean := self._alarm(alarm, start, end, duration)) is not None:
-                event.add_component(clean)
-
-    def _alarm(
-        self,
-        alarm: Component,
-        start: date | datetime,
-        end: date | datetime | None,
-        duration: timedelta | None,
-    ) -> Alarm | None:
-        action = str(alarm.get("ACTION", "")).strip().upper()
-        trigger_prop = alarm.get("TRIGGER")
-        trigger = getattr(trigger_prop, "dt", None)
-        if action not in {"AUDIO", "DISPLAY", "EMAIL"} or trigger is None:
-            return None
-        clean = Alarm()
-        clean.add("ACTION", action)
-        if isinstance(trigger, timedelta):
-            related = str(
-                getattr(trigger_prop, "params", {}).get("RELATED", "START")
-            ).upper()
-            if related == "END":
-                length = duration
-                if length is None and end is not None:
-                    length = end - start
-                if length is None:
-                    return None
-                trigger = trigger + length
-            clean.add("TRIGGER", trigger)
-        elif isinstance(trigger, datetime):
-            clean.add(
-                "TRIGGER",
-                trigger.astimezone(UTC)
-                if trigger.tzinfo
-                else trigger.replace(tzinfo=UTC),
-            )
-        else:
-            return None
-        description = _text(alarm, "DESCRIPTION") or self.summary or "Reminder"
-        if action in {"DISPLAY", "EMAIL"}:
-            clean.add("DESCRIPTION", description)
-        if action == "EMAIL":
-            attendees = [
-                a
-                for a in (_address(x) for x in _as_list(alarm.get("ATTENDEE")))
-                if a is not None
-            ]
-            if not attendees:
-                return None
-            clean.add("SUMMARY", _text(alarm, "SUMMARY") or description)
-            for attendee in attendees:
-                clean.add("ATTENDEE", attendee, encode=False)
-        repeat = alarm.get("REPEAT")
-        repeat_duration = getattr(alarm.get("DURATION"), "dt", None)
-        if (
-            repeat is not None
-            and isinstance(repeat_duration, timedelta)
-            and _int(repeat) > 0
-        ):
-            clean.add("DURATION", repeat_duration)
-            clean.add("REPEAT", _int(repeat))
-        return clean
+            new_end = end_or_default(new_start, None)
+        return Details(
+            summary=_text(source, "SUMMARY") or NO_TITLE,
+            start=new_start,
+            end=new_end,
+            description=_text(source, "DESCRIPTION") or "",
+            location=_text(source, "LOCATION") or "",
+        )
 
     def _stamp(self, component: Component) -> datetime | None:
-        value = self._value(component, "DTSTAMP")
-        if isinstance(value, datetime):
-            return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
-        return None
+        value = getattr(_first(component, "DTSTAMP"), "dt", None)
+        if not isinstance(value, datetime):
+            return None
+        return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
 
-    # -- special cases ------------------------------------------------------
 
-    def _expand(self, reason: str, freq: str) -> NormalizedGroup:
-        """Write each occurrence as its own event, with exact times."""
-        master = self.group.master
-        assert master is not None
-        calendar = Calendar()
-        for vtz in self.group.vtimezones.values():
-            calendar.add_component(vtz)
-        calendar.add_component(master)
-        for override in self.group.overrides:
-            calendar.add_component(override)
+def _after(start: When, duration: timedelta) -> When:
+    """Add a length: whole days keep the time of day, hours are exact."""
+    if not isinstance(start, datetime) or duration % timedelta(days=1) == timedelta(0):
+        return start + duration
+    return (start.astimezone(UTC) + duration).astimezone(start.tzinfo)
 
-        start = self._value(master, "DTSTART")
-        assert start is not None
-        now = self.ctx.now
-        horizon = EXPAND_SUB_DAILY if freq in SUB_DAILY else EXPAND_FUTURE
-        window_start = now - (timedelta(days=7) if freq in SUB_DAILY else EXPAND_PAST)
-        start_utc = _as_utc(start, self.ctx.local_tz)
-        window_start = max(window_start, start_utc)
-        window_end = now + horizon
-        if _is_finite(master):
-            window_start = min(window_start, start_utc)
-            window_end = max(window_end, start_utc + timedelta(days=366 * 5))
 
-        query = recurring_ical_events.of(calendar)
-        occurrences = []
-        for occurrence in query.between(window_start, window_end):
-            occurrences.append(occurrence)
-            if len(occurrences) >= MAX_EXPANDED:
-                self.notices.append(
-                    Notice(
-                        "expand_capped",
-                        f"Only the first {MAX_EXPANDED} occurrences were imported",
-                        self.summary,
-                    )
-                )
-                break
-
-        components = []
-        for occurrence in occurrences:
-            if str(occurrence.get("STATUS", "")).upper() == "CANCELLED":
-                continue
-            occurrence_start = self._value(occurrence, "DTSTART")
-            if occurrence_start is None:
-                continue
-            rep = (
-                Rep(Shape.ALL_DAY)
-                if not isinstance(occurrence_start, datetime)
-                else Rep(Shape.UTC)
-            )
-            stamp = (
-                occurrence_start.strftime("%Y%m%d")
-                if rep.shape is Shape.ALL_DAY
-                else _as_utc(occurrence_start, self.ctx.local_tz).strftime(
-                    "%Y%m%dT%H%M%SZ"
-                )
-            )
-            for name in ("RRULE", "RDATE", "EXDATE", "RECURRENCE-ID"):
-                occurrence.pop(name, None)
-            components.append(
-                self._clean(
-                    occurrence,
-                    rep,
-                    uid=f"{self.group.uid}{EXPANDED_UID_SEPARATOR}{stamp}",
-                )
-            )
-
-        self.notices.append(
-            Notice(
-                "expanded",
-                f"Imported as {len(components)} separate events because {reason}",
-                self.summary,
-            )
+def _shift_day(day: Any, days: int) -> str:
+    text = str(day).upper()
+    if text not in WEEKDAYS:
+        # "First Monday of the month" doesn't shift to one fixed weekday.
+        raise _CannotRepeatError(
+            "it repeats on different weekdays in Home Assistant's time zone"
         )
-        first = components[0] if components else None
-        return NormalizedGroup(
-            uid=self.group.uid,
-            components=components,
-            summary=self.summary,
-            start=first["DTSTART"].dt if first is not None else None,
-            end=_end_of(first) if first is not None else None,
-            all_day=first is not None and not isinstance(first["DTSTART"].dt, datetime),
-            recurring=True,
-            sequence=_int(master.get("SEQUENCE")),
-            dtstamp=self._stamp(master),
-            status_cancelled=str(master.get("STATUS", "")).upper() == "CANCELLED"
-            or self.ctx.method == "CANCEL",
-            expanded=True,
-            notices=self.notices,
-        )
-
-    def _orphan_overrides(self) -> NormalizedGroup:
-        """Import overrides that have no series as ordinary one-off events."""
-        components = []
-        for override in self.group.overrides:
-            start = self._value(override, "DTSTART") or self._value(
-                override, "RECURRENCE-ID"
-            )
-            if start is None:
-                continue
-            if self._value(override, "DTSTART") is None:
-                override = override.copy()
-                override.add("DTSTART", start)
-            rep = (
-                Rep(Shape.ALL_DAY)
-                if not isinstance(start, datetime)
-                else (
-                    Rep(Shape.FLOATING, self.ctx.local_tz)
-                    if start.tzinfo is None
-                    else Rep(Shape.UTC)
-                )
-            )
-            recurrence = self._value(override, "RECURRENCE-ID")
-            stamp = _stamp_text(recurrence or start, self.ctx.local_tz)
-            components.append(
-                self._clean(
-                    override,
-                    rep,
-                    uid=f"{self.group.uid}{EXPANDED_UID_SEPARATOR}{stamp}",
-                )
-            )
-        if not components:
-            return self._empty()
-        self.notices.append(
-            Notice(
-                "orphan_override",
-                "Changed occurrences without their series were imported as separate events",
-                self.summary,
-            )
-        )
-        first = components[0]
-        return NormalizedGroup(
-            uid=self.group.uid,
-            components=components,
-            summary=self.summary,
-            start=first["DTSTART"].dt,
-            end=_end_of(first),
-            all_day=not isinstance(first["DTSTART"].dt, datetime),
-            recurring=False,
-            sequence=max(_int(o.get("SEQUENCE")) for o in self.group.overrides),
-            dtstamp=self._stamp(self.group.overrides[0]),
-            expanded=True,
-            notices=self.notices,
-        )
-
-    def _cancel_instances_only(self) -> NormalizedGroup:
-        """Cancel some occurrences of a series that may already be on the calendar."""
-        instances = [
-            value
-            for override in self.group.overrides
-            if (value := self._value(override, "RECURRENCE-ID")) is not None
-        ]
-        return NormalizedGroup(
-            uid=self.group.uid,
-            components=[],
-            summary=self.summary,
-            start=instances[0] if instances else None,
-            end=None,
-            all_day=bool(instances) and not isinstance(instances[0], datetime),
-            recurring=True,
-            sequence=max(
-                (_int(o.get("SEQUENCE")) for o in self.group.overrides), default=0
-            ),
-            dtstamp=self._stamp(self.group.overrides[0])
-            if self.group.overrides
-            else None,
-            cancel_instances=instances,
-            notices=self.notices,
-        )
-
-    def _empty(self) -> NormalizedGroup:
-        return NormalizedGroup(
-            uid=self.group.uid,
-            components=[],
-            summary=self.summary,
-            start=None,
-            end=None,
-            all_day=False,
-            recurring=False,
-            notices=self.notices,
-        )
+    return WEEKDAYS[(WEEKDAYS.index(text) + days) % 7]
 
 
-def _copy_extras(source: Component, event: Event) -> None:
-    """Copy CONTACT, COMMENT and X- properties as plain text."""
-    for name in ("CONTACT", "COMMENT"):
-        for value in _as_list(source.get(name)):
-            if text := _clean_text(str(value)):
-                event.add(name, text[:MAX_TEXT])
-    for name in list(source.keys()):
-        upper = name.upper()
-        if not upper.startswith("X-") or upper in event or not _is_name(upper):
-            continue
-        for value in _as_list(source[name]):
-            text = _clean_text(str(value))
-            if text and len(text) <= MAX_EXTRA:
-                event.add(upper, text)
+def _is_cancelled(component: Component) -> bool:
+    return str(_first(component, "STATUS") or "").strip().upper() == "CANCELLED"
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -798,132 +588,31 @@ def _as_list(value: Any) -> list[Any]:
     return [value]
 
 
+def _first(component: Component | None, name: str) -> Any:
+    values = _as_list(component.get(name)) if component is not None else []
+    return values[0] if values else None
+
+
 def _text(component: Component | None, name: str) -> str | None:
-    if component is None:
+    value = _first(component, name)
+    if value is None:
         return None
-    values = _as_list(component.get(name))
-    if not values:
-        return None
-    text = _clean_text(str(values[0]))
-    return text or None
-
-
-def _clean_text(text: str) -> str:
-    return _CONTROL.sub("", text).strip()
+    text = str(value).replace("\r\n", "\n").replace("\r", "\n")
+    return _CONTROL.sub("", text).strip()[:MAX_TEXT].rstrip() or None
 
 
 def _int(value: Any) -> int:
     try:
-        return int(str(value).strip())
+        return max(0, int(str(value).strip()))
     except TypeError, ValueError:
         return 0
 
 
 def _range_future(override: Component) -> bool:
-    prop = override.get("RECURRENCE-ID")
-    params = getattr(prop, "params", {}) or {}
+    params = getattr(override.get("RECURRENCE-ID"), "params", {}) or {}
     return str(params.get("RANGE", "")).upper() == "THISANDFUTURE"
 
 
 def _is_finite(master: Component) -> bool:
     rules = _as_list(master.get("RRULE"))
-    if not rules:
-        return True
-    rule = rules[0]
-    return "COUNT" in rule or "UNTIL" in rule
-
-
-def _geo(prop: Any) -> tuple[float, float] | None:
-    if prop is None:
-        return None
-    try:
-        latitude, longitude = float(prop.latitude), float(prop.longitude)
-    except AttributeError, TypeError, ValueError:
-        return None
-    if -90 <= latitude <= 90 and -180 <= longitude <= 180:
-        return (latitude, longitude)
-    return None
-
-
-def _is_uri(text: str) -> bool:
-    return re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:\S+$", text) is not None
-
-
-def _is_name(name: str) -> bool:
-    return re.fullmatch(r"X-[A-Z0-9-]+", name) is not None
-
-
-def _categories(source: Component) -> list[str]:
-    result: list[str] = []
-    for prop in _as_list(source.get("CATEGORIES")):
-        for category in getattr(prop, "cats", None) or [str(prop)]:
-            # Local Calendar's parser splits CATEGORIES on commas before
-            # unescaping them, so a comma inside one name would split it.
-            text = _clean_text(str(category)).replace(",", " ")
-            if text and text not in result:
-                result.append(text)
-    return result
-
-
-_ADDRESS_PARAMS = (
-    "CN",
-    "CUTYPE",
-    "DELEGATED-FROM",
-    "DELEGATED-TO",
-    "DIR",
-    "MEMBER",
-    "PARTSTAT",
-    "ROLE",
-    "RSVP",
-    "SENT-BY",
-)
-_ENUM_PARAMS = {"CUTYPE", "PARTSTAT", "ROLE", "RSVP"}
-
-
-def _address(prop: Any) -> vCalAddress | None:
-    if prop is None:
-        return None
-    uri = _clean_text(str(prop))
-    if not uri or not _is_uri(uri):
-        return None
-    address = vCalAddress(uri)
-    for name in _ADDRESS_PARAMS:
-        value = getattr(prop, "params", {}).get(name)
-        if value is None:
-            continue
-        text = _clean_text(
-            str(value) if not isinstance(value, list) else ",".join(map(str, value))
-        )
-        if not text:
-            continue
-        address.params[name] = text.upper() if name in _ENUM_PARAMS else text
-    return address
-
-
-def _end_of(component: Event | None) -> date | datetime | None:
-    if component is None:
-        return None
-    start: date | datetime = component["DTSTART"].dt
-    if "DTEND" in component:
-        end: date | datetime = component["DTEND"].dt
-        return end
-    if "DURATION" in component:
-        duration: timedelta = component["DURATION"].dt
-        return start + duration
-    if isinstance(start, datetime):
-        return start
-    return start + timedelta(days=1)
-
-
-def _as_utc(value: date | datetime, local_tz: tzinfo) -> datetime:
-    if not isinstance(value, datetime):
-        value = datetime.combine(value, time(0))
-    if value.tzinfo is None:
-        value = value.replace(tzinfo=local_tz)
-    return value.astimezone(UTC)
-
-
-def _stamp_text(value: date | datetime, local_tz: tzinfo) -> str:
-    if not isinstance(value, datetime):
-        return value.strftime("%Y%m%d")
-    return _as_utc(value, local_tz).strftime("%Y%m%dT%H%M%SZ")
+    return not rules or "COUNT" in rules[0] or "UNTIL" in rules[0]

@@ -1,21 +1,22 @@
 """Badly formed files from the real world still import cleanly."""
 
-from datetime import UTC, datetime
+from datetime import datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 
-from custom_components.ics_importer.ics import Action, prepare_import
+from custom_components.ics_importer.ics import Action, plan_import, read_source
 from custom_components.ics_importer.ics.errors import (
     FileTooLargeError,
     InvalidFileError,
+    TooManyChangesError,
     TruncatedFileError,
 )
 
+from .harness import NOW, Harness
 from .helpers import fixture, stored_view
 
 DENVER = ZoneInfo("America/Denver")
-NOW = datetime(2026, 6, 1, tzinfo=UTC)
 WINDOW = (datetime(2026, 1, 1, tzinfo=DENVER), datetime(2027, 1, 1, tzinfo=DENVER))
 
 MESSY = (
@@ -76,19 +77,12 @@ MESSY = (
 def test_messy_file_imports() -> None:
     """BOM, CRLF, lowercase names, duplicates and bad values are all handled."""
     data = b"\xef\xbb\xbf" + MESSY.encode()
-    result = prepare_import(data, "", local_tz=DENVER, now=NOW)
-    assert result.new_text is not None
-    text = result.new_text
+    calendar = Harness(DENVER)
+    result = calendar.run(data)
+    text = calendar.text
     assert result.count(Action.ADD) == 3
     assert result.ignored == 1
-    assert "STATUS:CONFIRMED" in text
-    assert "PRIORITY:9" in text
-    assert "GEO" not in text
-    assert "RELATED-TO" not in text
-    assert "ATTACH" not in text
-    assert "X-CUSTOM-FIELD:kept" in text
     assert "A second summary" not in text
-    assert "DESCRIPTION:Caf" in text  # the first alarm got a description
     summaries = {o[0] for o in stored_view(text, DENVER, *WINDOW)}
     assert any(
         s.startswith("Café meetup") and s.endswith("multi-byte characters")
@@ -100,19 +94,11 @@ def test_messy_file_imports() -> None:
     assert "Ignored 1 task" in warnings
 
 
-def test_alarm_related_to_end_becomes_start_relative() -> None:
-    """A reminder 5 minutes before the end of a 1-hour event fires 55 minutes in."""
-    result = prepare_import(MESSY.encode(), "", local_tz=DENVER, now=NOW)
-    assert result.new_text is not None
-    assert "TRIGGER:PT55M" in result.new_text
-
-
 def test_reimporting_uidless_event_is_idempotent() -> None:
     """An event without a UID gets the same stand-in UID every time."""
-    first = prepare_import(MESSY.encode(), "", local_tz=DENVER, now=NOW)
-    assert first.new_text is not None
-    second = prepare_import(MESSY.encode(), first.new_text, local_tz=DENVER, now=NOW)
-    assert second.new_text is None
+    calendar = Harness(DENVER)
+    calendar.run(MESSY.encode())
+    assert calendar.run(MESSY.encode()).changes == []
 
 
 def test_windows_1252_file() -> None:
@@ -120,9 +106,9 @@ def test_windows_1252_file() -> None:
     data = fixture("mychart_request.ics").replace(
         b"New Patient", "Résumé review".encode("cp1252")
     )
-    result = prepare_import(data, "", local_tz=DENVER, now=NOW)
-    assert result.new_text is not None
-    assert "Résumé review" in result.new_text
+    calendar = Harness(DENVER)
+    result = calendar.run(data)
+    assert "Résumé review" in calendar.text
     assert any("Windows-1252" in warning for warning in result.warnings)
 
 
@@ -137,14 +123,14 @@ def test_windows_1252_file() -> None:
 def test_bad_files_are_refused(data: bytes, error: type[Exception]) -> None:
     """Unusable files raise a clear error instead of importing nothing."""
     with pytest.raises(error):
-        prepare_import(data, "", local_tz=DENVER, now=NOW)
+        read_source(data, local_tz=DENVER, now=NOW)
 
 
 def test_size_limit() -> None:
     """Files over the limit are refused before parsing."""
     with pytest.raises(FileTooLargeError):
-        prepare_import(
-            fixture("google_recurring.ics"), "", local_tz=DENVER, now=NOW, max_bytes=100
+        read_source(
+            fixture("google_recurring.ics"), local_tz=DENVER, now=NOW, max_bytes=100
         )
 
 
@@ -158,22 +144,38 @@ def test_one_broken_event_does_not_sink_the_file() -> None:
         "DTSTART:2026-03-01 not a date\nSUMMARY:Bad\nEND:VEVENT\n"
         "END:VCALENDAR\n"
     )
-    result = prepare_import(broken.encode(), "", local_tz=DENVER, now=NOW)
-    assert result.new_text is not None
-    assert "SUMMARY:Good" in result.new_text
-    assert "SUMMARY:Bad" not in result.new_text
+    calendar = Harness(DENVER)
+    calendar.run(broken.encode())
+    assert "SUMMARY:Good" in calendar.text
+    assert "SUMMARY:Bad" not in calendar.text
 
 
-def test_large_file_performance() -> None:
-    """5,000 events import in a reasonable time."""
+def test_text_survives_a_restart() -> None:
+    """Line breaks and odd characters read back the same after a restart."""
+    data = (
+        "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\nUID:text@example.com\n"
+        "DTSTAMP:20260101T000000Z\nDTSTART:20260301T150000Z\nSUMMARY:Text\n"
+        "DESCRIPTION: One\\r\\nTwo\x0b\\, \\; \\\\ three\\n\\n\n"
+        "END:VEVENT\nEND:VCALENDAR\n"
+    )
+    # The harness checks that nothing looks edited after a reload.
+    Harness(DENVER).run(data.encode())
+
+
+def _bulk(count: int) -> bytes:
     events = "".join(
         f"BEGIN:VEVENT\nUID:bulk-{i}@example.com\nDTSTAMP:20260101T000000Z\n"
         f"DTSTART:2026{(i % 12) + 1:02d}{(i % 28) + 1:02d}T{i % 24:02d}0000Z\n"
         f"DURATION:PT30M\nSUMMARY:Bulk {i}\nEND:VEVENT\n"
-        for i in range(5000)
+        for i in range(count)
     )
-    data = f"BEGIN:VCALENDAR\nVERSION:2.0\n{events}END:VCALENDAR\n".encode()
-    started = datetime.now()
-    result = prepare_import(data, "", local_tz=DENVER, now=NOW)
-    assert result.count(Action.ADD) == 5000
-    assert (datetime.now() - started).total_seconds() < 60
+    return f"BEGIN:VCALENDAR\nVERSION:2.0\n{events}END:VCALENDAR\n".encode()
+
+
+def test_too_many_changes_are_refused() -> None:
+    """Every event is saved separately, so there is a limit per import."""
+    source = read_source(_bulk(1001), local_tz=DENVER, now=NOW)
+    with pytest.raises(TooManyChangesError):
+        plan_import(source, [], {})
+    source = read_source(_bulk(1000), local_tz=DENVER, now=NOW)
+    assert plan_import(source, [], {}).count(Action.ADD) == 1000

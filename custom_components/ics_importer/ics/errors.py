@@ -37,16 +37,10 @@ class FileTooLargeError(InvalidFileError):
     key = "file_too_large"
 
 
-class TargetCalendarError(IcsImportError):
-    """The calendar we are importing into could not be read safely."""
+class TooManyChangesError(IcsImportError):
+    """The file would change more events than we can save one at a time."""
 
-    key = "target_unreadable"
-
-
-class VerificationError(IcsImportError):
-    """The merged calendar failed a safety check, so nothing was written."""
-
-    key = "verification_failed"
+    key = "too_many_changes"
 
 
 @dataclass(frozen=True, slots=True)

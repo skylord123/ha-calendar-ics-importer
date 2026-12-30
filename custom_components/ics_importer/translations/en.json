@@ -42,17 +42,17 @@
     }
   },
   "exceptions": {
-    "backup_missing": {
-      "message": "The backup from before the last import is missing, so it can't be undone."
-    },
     "calendar_not_found": {
       "message": "{entity_id} was not found."
     },
     "calendar_not_loaded": {
       "message": "{entity_id} is not loaded right now. Check the Local Calendar integration."
     },
+    "calendar_not_supported": {
+      "message": "{entity_id} doesn't allow adding, changing and deleting events in this Home Assistant version."
+    },
     "changed_since_import": {
-      "message": "{calendar} has changed since the last import, so undo would lose those changes."
+      "message": "Events from the last import into {calendar} were edited since, so undo would lose those edits."
     },
     "file_too_large": {
       "message": "The file is {size_kb} KB, over the {limit_kb} KB limit set in the integration options."
@@ -78,36 +78,26 @@
     "path_not_found": {
       "message": "{path} could not be read."
     },
-    "target_unreadable": {
-      "message": "The calendar's own file could not be read, so nothing was changed."
+    "reverse_failed": {
+      "message": "The import into {calendar} stopped partway and could not be fully reversed. Run undo to try again, and see the log for details."
+    },
+    "too_many_changes": {
+      "message": "This file would make {count} changes, over the limit of {limit} per import. Split it into smaller files."
     },
     "truncated_file": {
       "message": "The file is incomplete: it ends before the calendar does. Try downloading it again."
     },
+    "undo_failed": {
+      "message": "The undo in {calendar} stopped partway. Run undo again to finish it, and see the log for details."
+    },
     "unknown_time_zone": {
       "message": "Home Assistant's time zone ({time_zone}) could not be loaded. Check it in the general settings."
-    },
-    "unsupported_version": {
-      "message": "This version of Calendar ICS Importer doesn't support your Home Assistant version's Local Calendar."
     },
     "upload_not_found": {
       "message": "The uploaded file was not found. Upload it again."
     },
-    "verification_failed": {
-      "message": "The import was stopped because the calendar would not have loaded correctly afterwards. Nothing was changed."
-    },
     "write_failed": {
-      "message": "The calendar file could not be written. Nothing was changed."
-    }
-  },
-  "issues": {
-    "local_calendar_changed": {
-      "description": "Local Calendar changed in this Home Assistant version, so imports now briefly reload the calendar instead of updating it in place. Imports still work. Update Calendar ICS Importer when a new version is available.",
-      "title": "Calendar ICS Importer needs an update"
-    },
-    "local_calendar_unsupported": {
-      "description": "Local Calendar changed in a way this version of Calendar ICS Importer doesn't understand, so imports are turned off to keep your calendars safe. Update Calendar ICS Importer.",
-      "title": "Calendar ICS Importer can't import right now"
+      "message": "The calendar did not accept the events, so the import was reversed. See the log for details."
     }
   },
   "options": {
@@ -115,12 +105,10 @@
       "init": {
         "data": {
           "admin_only": "Only administrators can import",
-          "backups_to_keep": "Backups to keep per calendar",
           "max_file_size_mb": "Largest file to accept"
         },
         "data_description": {
           "admin_only": "When off, anyone who can use your dashboards can import.",
-          "backups_to_keep": "A copy of the calendar is saved before every import, in .storage/ics_importer/backups.",
           "max_file_size_mb": "Larger files are refused."
         },
         "title": "Calendar ICS Importer options"
@@ -160,7 +148,7 @@
       "name": "Import .ics file"
     },
     "undo_last_import": {
-      "description": "Puts a calendar back the way it was before its last import, if it hasn't changed since.",
+      "description": "Reverses a calendar's last import, if the imported events haven't been edited since. Other events are left alone.",
       "name": "Undo last import"
     }
   }

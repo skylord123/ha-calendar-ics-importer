@@ -8,14 +8,12 @@ from homeassistant.helpers.typing import ConfigType
 from .const import DOMAIN
 from .frontend import async_register_card, async_remove_card
 from .services import async_setup_services
-from .transaction import async_check_compatibility
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 
 
 async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
     """Register the actions and the dashboard card."""
-    async_check_compatibility(hass)
     async_setup_services(hass)
     await async_register_card(hass)
     return True

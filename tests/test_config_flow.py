@@ -11,7 +11,6 @@ from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.ics_importer.const import (
     CONF_ADMIN_ONLY,
-    CONF_BACKUPS_TO_KEEP,
     CONF_MAX_FILE_SIZE_MB,
     DOMAIN,
     SUBENTRY_IMPORT,
@@ -49,12 +48,11 @@ async def test_options_flow(
     assert result["type"] is FlowResultType.FORM
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
-        {CONF_ADMIN_ONLY: True, CONF_BACKUPS_TO_KEEP: 5, CONF_MAX_FILE_SIZE_MB: 2},
+        {CONF_ADMIN_ONLY: True, CONF_MAX_FILE_SIZE_MB: 2},
     )
     assert result["type"] is FlowResultType.CREATE_ENTRY
     assert importer_entry.options == {
         CONF_ADMIN_ONLY: True,
-        CONF_BACKUPS_TO_KEEP: 5,
         CONF_MAX_FILE_SIZE_MB: 2,
     }
 
@@ -91,7 +89,7 @@ async def test_import_from_integration_page(
         Path(hass.config.path(".storage/local_calendar.dev_calendar.ics"))
         .read_text()
         .count("BEGIN:VEVENT")
-        == 5
+        == 4  # the cancelled occurrence is an exception to its series
     )
 
 

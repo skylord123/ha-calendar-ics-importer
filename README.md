@@ -76,7 +76,7 @@ response_variable: result
 
 `result` tells you what happened: `added`, `updated`, `cancelled`, `skipped`, plus the list of `events` and any `warnings`.
 
-To put a calendar back the way it was before its last import:
+To undo the last import into a calendar:
 
 ```yaml
 action: ics_importer.undo_last_import
@@ -88,38 +88,42 @@ target:
 
 Every event in an `.ics` file has an ID. When the file has an event with the same ID as one on your calendar:
 
-- **Update it if the file is newer** (default): a rescheduled appointment replaces the old one, and importing the same file twice changes nothing.
+- **Update it if the file is newer** (default): a rescheduled appointment replaces the old one, and importing the same file twice changes nothing. This works for events that were imported with this integration. For others it can't tell which version is newer, so it keeps the one on the calendar.
 - **Keep the one on the calendar**: never change existing events.
 - **Replace it**: the file always wins.
 
-A cancellation file (the kind sent when an appointment is called off) marks the event as cancelled, and it disappears from your calendar.
+A cancellation file (the kind sent when an appointment is called off) removes the event from your calendar.
+
+A repeating event that was not added by this integration is never changed or removed, because that could not be undone. Delete it yourself first if you want the file's version.
 
 ## What gets imported
 
-Everything you'd expect: titles, times, all-day and multi-day events, locations, descriptions, repeating events (including skipped or moved occurrences), reminders, organizer and attendees.
+Everything Home Assistant shows for an event: titles, times, all-day and multi-day events, locations, descriptions and repeating events (including skipped or moved occurrences).
 
 **Times are always right.** Files from Outlook, Exchange and Google use time zone names Home Assistant doesn't know, like "Eastern Standard Time". Those are matched to the real time zone, so events show at the correct local time, including across daylight saving changes.
 
 A few things are changed on the way in, and the import lists any it touched:
 
-- A repeating event that Local Calendar can't store exactly becomes one event per occurrence, so the times stay right. This happens for events repeating more often than daily, and for some UK, Irish and Portuguese events when Home Assistant is set to a different time zone.
+- A repeating event that Local Calendar can't store exactly becomes one event per occurrence, so the times stay right. This happens for events repeating more often than daily, and for events from a time zone that changes its clocks on different dates than yours (such as a London meeting when Home Assistant is in Denver). If such an event never ends, the next year of it is imported.
+- An event in the second pass through the hour that repeats when clocks go back is skipped, because Local Calendar can't tell it from the first.
 - Tasks, journal entries and free/busy blocks are skipped. Only events are imported.
-- File attachments and links between events are left out.
+- Reminders, organizer, attendees, attachments and links between events are left out. Home Assistant doesn't show them, and its calendars have no way to add them.
 
 ## Safety
 
-Your calendar file is never left broken:
+- Events are added, changed and removed the same way Home Assistant's own calendar page does it. Local Calendar's files are never touched directly, and your other events are left alone.
+- After an import, the calendar is read back to check that every event is at the right time. If anything is off, or the calendar refuses an event, the whole import is reversed.
+- **Undo** removes what the last import added and brings back what it changed or removed. It works even if you added other events since. If you edited one of the imported events, undo stops instead of losing your edit.
 
-- The new calendar is fully checked before anything is saved: it must load, keep all your existing events unchanged, and put every new event at the right time. If anything is off, nothing is changed.
-- A copy of the calendar is saved before every import, in `.storage/ics_importer/backups/` (Home Assistant backups include it).
-- **Undo** puts the calendar back as long as it hasn't changed since the import.
+## Large files
+
+Local Calendar saves its whole file again for every event, so large imports take a while: about 10 seconds for 500 events on a fast computer, longer on a Raspberry Pi. One import can make up to 1,000 changes. Split bigger files up.
 
 ## Options
 
 **Settings → Devices & services → Calendar ICS Importer → ⚙️**
 
 - **Only administrators can import.** Off by default, so anyone who uses your dashboards can import.
-- **Backups to keep per calendar.** Default 20.
 - **Largest file to accept.** Default 10 MB.
 
 ## Troubleshooting

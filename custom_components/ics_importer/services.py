@@ -13,11 +13,7 @@ from homeassistant.core import (
     SupportsResponse,
     callback,
 )
-from homeassistant.exceptions import (
-    HomeAssistantError,
-    ServiceValidationError,
-    Unauthorized,
-)
+from homeassistant.exceptions import ServiceValidationError, Unauthorized
 from homeassistant.helpers import config_validation as cv, entity_registry as er
 from homeassistant.helpers.service import async_extract_entity_ids
 from homeassistant.util.hass_dict import HassKey
@@ -29,10 +25,8 @@ from .const import (
     ATTR_ON_EXISTING,
     ATTR_PATH,
     CONF_ADMIN_ONLY,
-    CONF_BACKUPS_TO_KEEP,
     CONF_MAX_FILE_SIZE_MB,
     DEFAULT_ADMIN_ONLY,
-    DEFAULT_BACKUPS_TO_KEEP,
     DEFAULT_MAX_FILE_SIZE_MB,
     DOMAIN,
     LOCAL_CALENDAR,
@@ -40,7 +34,7 @@ from .const import (
     SERVICE_UNDO_LAST_IMPORT,
 )
 from .ics import ImportResult, OnExisting
-from .ics.errors import IcsImportError, TargetCalendarError, VerificationError
+from .ics.errors import IcsImportError
 from .transaction import CalendarTarget, Importer, resolve_target
 
 DATA_IMPORTER: HassKey[Importer] = HassKey(DOMAIN)
@@ -65,7 +59,6 @@ def get_options(hass: HomeAssistant) -> dict[str, Any]:
     """Return the integration's options, with defaults."""
     options: dict[str, Any] = {
         CONF_ADMIN_ONLY: DEFAULT_ADMIN_ONLY,
-        CONF_BACKUPS_TO_KEEP: DEFAULT_BACKUPS_TO_KEEP,
         CONF_MAX_FILE_SIZE_MB: DEFAULT_MAX_FILE_SIZE_MB,
     }
     for entry in hass.config_entries.async_entries(DOMAIN):
@@ -155,13 +148,8 @@ async def async_run_import(
             on_existing=on_existing,
             dry_run=dry_run,
             max_bytes=int(options[CONF_MAX_FILE_SIZE_MB]) * 1024 * 1024,
-            backups_to_keep=int(options[CONF_BACKUPS_TO_KEEP]),
             user_id=user_id,
         )
-    except (VerificationError, TargetCalendarError) as err:
-        raise HomeAssistantError(
-            translation_domain=DOMAIN, translation_key=err.key
-        ) from err
     except IcsImportError as err:
         raise ServiceValidationError(
             translation_domain=DOMAIN,
@@ -217,15 +205,12 @@ async def _async_handle_undo(call: ServiceCall) -> ServiceResponse:
     hass = call.hass
     await async_check_permission(hass, call)
     target = await _async_single_target(hass, call)
-    options = get_options(hass)
-    record = await hass.data[DATA_IMPORTER].async_undo(
-        target, int(options[CONF_BACKUPS_TO_KEEP])
-    )
+    import_id = await hass.data[DATA_IMPORTER].async_undo(target)
     if not call.return_response:
         return None
     return {
         "calendar": target.entity_id,
-        "import_id": record.import_id,
+        "import_id": import_id,
         "restored": True,
     }
 

@@ -1,19 +1,11 @@
-"""Split a calendar file into its components without re-serializing it.
+"""Split an uploaded file into its components.
 
-The importer only ever adds or swaps whole top-level components. Everything
-else in the Local Calendar file is copied through byte for byte, so events the
-user already has are never rewritten by us.
+Used when the file can't be parsed in one go, so that each event can be tried
+on its own and one broken event doesn't sink the rest.
 """
 
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-
-EMPTY_CALENDAR = (
-    "BEGIN:VCALENDAR\n"
-    "PRODID:-//homeassistant.io//local_calendar 1.0//EN\n"
-    "VERSION:2.0\n"
-    "END:VCALENDAR\n"
-)
 
 
 class SpliceError(ValueError):
@@ -27,45 +19,18 @@ class Block:
     kind: str
     text: str
     uid: str | None = None
-    recurrence_id: str | None = None
-    tzid: str | None = None
 
 
 @dataclass(slots=True)
 class CalendarText:
-    """A single VCALENDAR split into head, segments and tail."""
+    """A single VCALENDAR split into its components and loose properties."""
 
-    head: str
     segments: list[Block | str] = field(default_factory=list)
-    tail: str = ""
-    newline: str = "\n"
 
     @property
     def blocks(self) -> list[Block]:
         """Return the top-level components."""
         return [seg for seg in self.segments if isinstance(seg, Block)]
-
-    def render(
-        self,
-        drop: Callable[[Block], bool] | None = None,
-        add: list[str] | None = None,
-    ) -> str:
-        """Return the calendar text with some blocks dropped and others added.
-
-        Added block text may use LF line endings; it is converted to the file's
-        own line ending. Kept segments are copied unchanged.
-        """
-        out = [self.head]
-        for seg in self.segments:
-            if isinstance(seg, Block) and drop is not None and drop(seg):
-                continue
-            out.append(seg.text if isinstance(seg, Block) else seg)
-        for text in add or ():
-            if self.newline != "\n":
-                text = text.replace("\r\n", "\n").replace("\n", self.newline)
-            out.append(text)
-        out.append(self.tail)
-        return "".join(out)
 
 
 def split_property(line: str) -> tuple[str, str, str]:
@@ -110,14 +75,7 @@ def _unfold(physical: list[str]) -> str:
 
 def split_calendar(text: str) -> CalendarText:
     """Split the text of a calendar file that holds exactly one VCALENDAR."""
-    if not text.strip():
-        text = EMPTY_CALENDAR
-
-    head: list[str] = []
     segments: list[Block | str] = []
-    tail: list[str] = []
-    newline = "\r\n" if "\r\n" in text else "\n"
-
     state = "head"
     block_lines: list[str] = []
     block_depth = 0
@@ -127,7 +85,6 @@ def split_calendar(text: str) -> CalendarText:
         name, _, value = split_property(logical)
         raw = "".join(physical)
         if state == "head":
-            head.append(raw)
             if name == "BEGIN" and value.strip().upper() == "VCALENDAR":
                 state = "body"
             elif logical.strip():
@@ -138,7 +95,6 @@ def split_calendar(text: str) -> CalendarText:
         if state == "tail":
             if name == "BEGIN" and value.strip().upper() == "VCALENDAR":
                 raise SpliceError("The calendar file holds more than one calendar")
-            tail.append(raw)
             continue
         if block is not None:
             block_lines.append(raw)
@@ -154,13 +110,8 @@ def split_calendar(text: str) -> CalendarText:
                     block.text = "".join(block_lines)
                     segments.append(block)
                     block = None
-            elif block_depth == 1:
-                if name == "UID":
-                    block.uid = value.strip()
-                elif name == "RECURRENCE-ID":
-                    block.recurrence_id = value.strip()
-                elif name == "TZID":
-                    block.tzid = value.strip()
+            elif block_depth == 1 and name == "UID":
+                block.uid = value.strip()
             continue
         if name == "BEGIN":
             block = Block(kind=value.strip().upper(), text="")
@@ -169,16 +120,10 @@ def split_calendar(text: str) -> CalendarText:
         elif name == "END":
             if value.strip().upper() != "VCALENDAR":
                 raise SpliceError(f"Unexpected END:{value.strip()}")
-            tail.append(raw)
             state = "tail"
         else:
             segments.append(raw)
 
     if block is not None or state != "tail":
         raise SpliceError("The calendar file is incomplete")
-    tail_text = "".join(tail)
-    if not tail_text.endswith(("\n", "\r")):
-        tail_text += newline
-    return CalendarText(
-        head="".join(head), segments=segments, tail=tail_text, newline=newline
-    )
+    return CalendarText(segments=segments)

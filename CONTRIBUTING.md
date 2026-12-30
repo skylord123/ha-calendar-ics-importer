@@ -44,8 +44,8 @@ make build-card
 The tests that matter most:
 
 - `tests/ics/test_oracle.py` imports every fixture and checks each occurrence against an independent library (`recurring-ical-events`), with Home Assistant in Denver, London and Sydney.
-- `tests/ics/test_safety.py` checks the safety checks refuse broken results, and fuzzes random events: every import must load and match the oracle, or be refused.
-- `tests/test_services.py` runs the actions in a real (test) Home Assistant: live updates, undo, rollback on failure, permissions and uploads.
+- `tests/ics/test_safety.py` fuzzes random events: every import into a real Local Calendar entity must match the oracle, also after a restart.
+- `tests/test_services.py` runs the actions in a real (test) Home Assistant: live updates, undo, reversing a failed import, permissions and uploads.
 
 Run the fuzz test longer with `ICS_FUZZ_EXAMPLES=2000 make test ARGS="-k fuzz"`.
 
@@ -53,8 +53,10 @@ When you fix an import problem, add the file (with fake data) to `tests/fixtures
 
 ## How it works
 
-- `custom_components/ics_importer/ics/` turns an uploaded file into new calendar text. It has no Home Assistant imports. It reads the file leniently with `icalendar`, maps time zones to real IANA zones, rewrites each event into a form Local Calendar stores exactly, splices it into the calendar file without touching existing events, and verifies the result.
-- `transaction.py` applies the change to the running Local Calendar under its own lock, with a backup first and a rollback if anything fails.
+- `custom_components/ics_importer/ics/` turns an uploaded file into a list of changes. It has no Home Assistant imports. It reads the file leniently with `icalendar`, maps time zones to real IANA zones, converts each event into what the calendar entity's methods accept (`model.py`), and compares it with what is on the calendar and what was imported before.
+- `calendar_events.py` reads and changes the calendar, only through the entity's `async_get_events`, `async_create_event`, `async_update_event` and `async_delete_event`. Never read or write another integration's files or private attributes.
+- `history.py` keeps our own record of imported events in Home Assistant's storage: UID, sequence, timestamp and the previous version. Undo and "update if newer" use it.
+- `transaction.py` runs an import: write the changes, read them back, and reverse everything if something is off. It also runs undo.
 - `frontend/` is the card (TypeScript and Lit). The built file is committed to `custom_components/ics_importer/frontend/`, and CI checks that it matches the source.
 
 ## Releasing
