@@ -3,7 +3,8 @@
 pytest-homeassistant installs Home Assistant core but not the requirements of
 its integrations. We need `ical` exactly as local_calendar pins it, and
 `icalendar` as core pins it (through caldav), for the HA version installed in
-the current environment. Our own manifest's requirements are added too, so a
+the current environment. The test plugin also patches `habluetooth`, and fails
+with a newer version than HA's. Our own manifest's requirements are added too, so a
 range that excludes HA's pin fails the install instead of passing quietly.
 
 Usage: python dev/ha_requirements.py > /tmp/ha-req.txt && pip install -r /tmp/ha-req.txt
@@ -17,7 +18,11 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 # (integration, package) pairs whose pins we take from HA's manifests.
-PINNED_BY_HA = [("local_calendar", "ical"), ("caldav", "icalendar")]
+PINNED_BY_HA = [
+    ("local_calendar", "ical"),
+    ("caldav", "icalendar"),
+    ("bluetooth", "habluetooth"),
+]
 
 
 def main() -> int:
