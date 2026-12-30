@@ -10,7 +10,7 @@ import_ics:
         file:
           accept: ".ics,text/calendar"
     path:
-      example: "/config/www/appointment.ics"
+      example: "/config/inbox/appointment.ics"
       selector:
         text:
     on_existing:
