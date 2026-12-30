@@ -16,7 +16,6 @@ import logging
 from pathlib import Path
 from typing import Any
 import uuid
-from zoneinfo import ZoneInfo
 
 from homeassistant.components.calendar.const import DATA_COMPONENT
 from homeassistant.config_entries import ConfigEntry, ConfigEntryState
@@ -193,7 +192,13 @@ class Importer:
         user_id: str | None,
     ) -> tuple[ImportResult, str | None]:
         """Import `data` into the calendar. Returns the result and an import id."""
-        local_tz = ZoneInfo(self.hass.config.time_zone)
+        time_zone = self.hass.config.time_zone
+        if (local_tz := await dt_util.async_get_time_zone(time_zone)) is None:
+            raise HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="unknown_time_zone",
+                translation_placeholders={"time_zone": time_zone},
+            )
 
         def plan(existing: str | None) -> ImportResult:
             return prepare_import(

@@ -84,6 +84,9 @@
     "truncated_file": {
       "message": "The file is incomplete: it ends before the calendar does. Try downloading it again."
     },
+    "unknown_time_zone": {
+      "message": "Home Assistant's time zone ({time_zone}) could not be loaded. Check it in the general settings."
+    },
     "unsupported_version": {
       "message": "This version of Calendar ICS Importer doesn't support your Home Assistant version's Local Calendar."
     },
